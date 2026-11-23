@@ -56,12 +56,23 @@ if [ "$1" = "--x11" ] || { [ -n "$DISPLAY" ] && [ -z "$WAYLAND_DISPLAY" ]; }; th
   exit $rc
 fi
 
-# NVIDIA's driver: the desktop needs it to drive the display (modeset); its hardware pointer can glitch on wlroots,
-# and a software pointer costs nothing when the graphics card is doing the drawing.
+# NVIDIA's driver: keep the hardware pointer - a software pointer makes the whole screen redraw on every mouse
+# movement (1000 times a second with a gaming mouse), which made menus judder on NVIDIA.
 if [ -d /sys/module/nvidia_drm ]; then
-  export WLR_NO_HARDWARE_CURSORS=1
-  log "NVIDIA driver loaded (modeset=$(cat /sys/module/nvidia_drm/parameters/modeset 2>/dev/null))"
+  log "NVIDIA driver $(cat /sys/module/nvidia/version 2>/dev/null) (modeset=$(cat /sys/module/nvidia_drm/parameters/modeset 2>/dev/null))"
 fi
+
+# Graphics settings for this PC, if any (Settings > Display > Graphics compatibility, or by hand), one per line:
+#   WLR_DRM_NO_ATOMIC=1        older display mode - fixes stutter on some NVIDIA cards
+#   WLR_RENDERER=vulkan        draw with Vulkan instead of OpenGL
+#   WLR_NO_HARDWARE_CURSORS=1  software pointer, if the pointer is invisible or glitches
+for f in /etc/stoa/session.env "${XDG_CONFIG_HOME:-$HOME/.config}/stoa/session.env"; do
+  [ -f "$f" ] || continue
+  while IFS='=' read -r k v; do
+    case "$k" in WLR_DRM_NO_ATOMIC|WLR_RENDERER|WLR_NO_HARDWARE_CURSORS|WLR_DRM_DEVICES|__GL_*|GBM_BACKEND)
+      export "$k=$v"; log "setting from $f: $k=$v" ;; esac
+  done < "$f"
+done
 
 # Remember when a real PC (not a VM) is drawing in software: Stoa Doctor explains and offers the driver fix.
 SLOW="${XDG_CACHE_HOME:-$HOME/.cache}/stoa/software-rendering"

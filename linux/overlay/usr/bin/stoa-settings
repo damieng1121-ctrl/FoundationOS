@@ -179,6 +179,36 @@ def outputs():
     return res
 
 
+SESSION_ENV = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "stoa", "session.env")
+GFX_MODES = [("auto", "Automatic (recommended)"),
+             ("noatomic", "Smoother on some NVIDIA cards (older display mode)"),
+             ("vulkan", "Draw with Vulkan"),
+             ("noatomic+vulkan", "Both of the above"),
+             ("softcursor", "Software pointer (if the pointer is invisible or glitches)")]
+GFX_ENV = {"noatomic": {"WLR_DRM_NO_ATOMIC": "1"}, "vulkan": {"WLR_RENDERER": "vulkan"},
+           "noatomic+vulkan": {"WLR_DRM_NO_ATOMIC": "1", "WLR_RENDERER": "vulkan"},
+           "softcursor": {"WLR_NO_HARDWARE_CURSORS": "1"}, "auto": {}}
+
+
+def current_gfx_mode():
+    try:
+        env = dict(l.strip().split("=", 1) for l in open(SESSION_ENV) if "=" in l and not l.startswith("#"))
+    except OSError:
+        env = {}
+    for key, want in GFX_ENV.items():
+        if want and all(env.get(k) == v for k, v in want.items()) and len(env) == len(want):
+            return key
+    return "auto"
+
+
+def set_gfx_mode(key):
+    os.makedirs(os.path.dirname(SESSION_ENV), exist_ok=True)
+    with open(SESSION_ENV, "w") as f:
+        f.write("# Graphics compatibility (Settings > Display). Read when you sign in.\n")
+        for k, v in GFX_ENV.get(key, {}).items():
+            f.write(f"{k}={v}\n")
+
+
 def display_dialog(parent):
     outs = outputs()
     dlg = Gtk.Dialog(title="Display", transient_for=parent, modal=True)
@@ -200,8 +230,24 @@ def display_dialog(parent):
         combos.append((name, combo))
     box.add(ui.css(Gtk.Label(label="Tip: in VirtualBox, VMware or Hyper-V choose Automatic and resize the VM window.",
                              xalign=0, wrap=True, max_width_chars=50), "f-muted"))
+    # Graphics compatibility: workarounds for menus or the pointer stuttering (mostly NVIDIA cards).
+    box.add(ui.css(Gtk.Label(label="Graphics compatibility", xalign=0), "f-h2"))
+    gfx = Gtk.ComboBoxText()
+    for key, label in GFX_MODES:
+        gfx.append(key, label)
+    gfx.set_active_id(current_gfx_mode())
+    box.add(gfx)
+    box.add(ui.css(Gtk.Label(label="If menus or the pointer stutter, try the other options one at a time. Takes "
+                             "effect after you sign out and back in.", xalign=0, wrap=True, max_width_chars=50),
+                   "f-muted"))
     dlg.show_all()
     if dlg.run() == Gtk.ResponseType.OK:
+        if gfx.get_active_id() != current_gfx_mode():
+            set_gfx_mode(gfx.get_active_id())
+            note = Gtk.MessageDialog(transient_for=parent, modal=True, message_type=Gtk.MessageType.INFO,
+                                     buttons=Gtk.ButtonsType.OK, text="Sign out and back in to use the new setting")
+            note.run()
+            note.destroy()
         auto = True
         for name, combo in combos:
             mode = combo.get_active_id()
