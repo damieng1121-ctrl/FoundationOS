@@ -240,6 +240,9 @@ def display_dialog(parent):
     box.add(ui.css(Gtk.Label(label="If menus or the pointer stutter, try the other options one at a time. Takes "
                              "effect after you sign out and back in.", xalign=0, wrap=True, max_width_chars=50),
                    "f-muted"))
+    test = ui.css(Gtk.Button(label="Test the pointer…", halign=Gtk.Align.START), "f-ghost")
+    test.connect("clicked", lambda *_: ui.spawn("stoa-pointer-test"))
+    box.add(test)
     dlg.show_all()
     if dlg.run() == Gtk.ResponseType.OK:
         if gfx.get_active_id() != current_gfx_mode():

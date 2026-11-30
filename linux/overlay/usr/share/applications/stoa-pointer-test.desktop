@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Pointer test
+Comment=Check the mouse pointer is drawn where Stoa thinks it is
+Exec=stoa-pointer-test
+Icon=input-mouse
+Categories=Settings;HardwareSettings;
+Keywords=mouse;pointer;cursor;offset;test;calibrate;
