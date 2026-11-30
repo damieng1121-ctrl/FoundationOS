@@ -5,7 +5,8 @@ stoa-shell >/dev/null 2>&1 &
 # Keep the desktop sized to the screen (VM window resizes, monitors, compatibility mode).
 stoa-display-follow >/dev/null 2>&1 &
 mako >/dev/null 2>&1 &
-lxpolkit >/dev/null 2>&1 &
+# Password prompt for administrator tasks, restarted if it ever stops.
+stoa-polkit-agent >/dev/null 2>&1 &
 command -v spice-vdagent >/dev/null && spice-vdagent >/dev/null 2>&1 &
 # Stoa Protect: scan new downloads for viruses as they arrive.
 stoa-protect watch >/dev/null 2>&1 &

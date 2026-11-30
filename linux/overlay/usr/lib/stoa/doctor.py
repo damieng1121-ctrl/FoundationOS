@@ -251,8 +251,19 @@ def run_checks():
 
 # ------------------------------------------------------------------ fixes
 
+def _ensure_polkit_agent():
+    """Start the password prompt if it isn't running (pkexec fails with 'textual authentication agent' otherwise)."""
+    if subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "lxpolkit"], capture_output=True).returncode != 0:
+        subprocess.Popen(["lxpolkit"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(1.5)
+
+
 def _root(*args):
+    _ensure_polkit_agent()
     rc, out, err = _run("pkexec", HELPER, *args, timeout=900)
+    if "authentication agent" in err:  # the prompt wasn't ready yet: start it and try once more
+        _ensure_polkit_agent()
+        rc, out, err = _run("pkexec", HELPER, *args, timeout=900)
     if rc == 126:
         return False, "Cancelled."
     return rc == 0, (out + err).strip()[-400:]

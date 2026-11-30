@@ -1,0 +1,14 @@
+#!/bin/sh
+# Keep the password prompt ("authentication agent") running for the whole session.
+# Without one, anything that asks for the administrator password (installing drivers, the NVIDIA add-on,
+# updates) fails with "Error creating textual authentication agent". If lxpolkit ever exits, start it again.
+fails=0
+while :; do
+    start=$(date +%s)
+    lxpolkit >/dev/null 2>&1
+    # Another agent already registered (e.g. a second copy) or Wayland went away: back off, give up after a while.
+    if [ $(( $(date +%s) - start )) -lt 5 ]; then fails=$((fails + 1)); else fails=0; fi
+    [ -z "$WAYLAND_DISPLAY" ] && [ -z "$DISPLAY" ] && exit 0
+    [ "$fails" -ge 20 ] && exit 1
+    sleep $(( fails < 5 ? 1 : 15 ))
+done
