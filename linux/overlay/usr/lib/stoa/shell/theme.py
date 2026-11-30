@@ -90,7 +90,10 @@ button.fs-ai.fs-busy { opacity: 0.6; }
 .fs-row {
   background: transparent; border: none; border-radius: 8px; padding: 6px 10px; color: #e9edf7; box-shadow: none;
 }
-.fs-row:hover, .fs-row:focus { background-color: rgba(255,255,255,0.08); }
+/* Only the row under the pointer fills in; keyboard focus is a thin outline, so a row you clicked earlier never
+   looks highlighted next to the one you're pointing at. */
+.fs-row:hover { background-color: rgba(255,255,255,0.08); }
+.fs-row:focus { box-shadow: inset 0 0 0 1px rgba(79,140,255,0.55); }
 .fs-letter { color: #4f8cff; font-weight: 800; font-size: 13px; padding: 10px 10px 2px 10px; }
 .fs-footer { background-color: rgba(255,255,255,0.04); border-radius: 0 0 16px 16px; padding: 10px 18px; }
 .fs-avatar { background-color: #4f8cff; color: white; border-radius: 18px; min-width: 36px; min-height: 36px;

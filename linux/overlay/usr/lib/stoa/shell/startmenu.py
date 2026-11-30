@@ -97,7 +97,7 @@ class StartMenu(Popup):
         return b
 
     def _row(self, a, sub=None, size=24):
-        b = theme.css(Gtk.Button(), "fs-row")
+        b = theme.css(Gtk.Button(focus_on_click=False), "fs-row")
         h = Gtk.Box(spacing=12)
         h.pack_start(app_icon(a, size), False, False, 0)
         t = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -126,7 +126,7 @@ class StartMenu(Popup):
             rec.attach(theme.css(Gtk.Label(label="Files you open recently will appear here.", xalign=0), "fs-muted"),
                        0, 0, 2, 1)
         for i, p in enumerate(files):
-            b = theme.css(Gtk.Button(), "fs-row")
+            b = theme.css(Gtk.Button(focus_on_click=False), "fs-row")
             h = Gtk.Box(spacing=10)
             ct, _ = Gio.content_type_guess(p, None)
             img = apps.sized_icon(Gio.content_type_get_icon(ct), 28)
@@ -171,7 +171,7 @@ class StartMenu(Popup):
         user = Gtk.Box(spacing=10)
         user.pack_start(av, False, False, 0)
         user.pack_start(Gtk.Label(label=name, xalign=0), False, False, 0)
-        ub = theme.css(Gtk.Button(), "fs-row")
+        ub = theme.css(Gtk.Button(focus_on_click=False), "fs-row")
         ub.add(user)
         ub.connect("clicked", lambda *_: self._run("stoa-settings accounts"))
         foot.pack_start(ub, False, False, 0)
@@ -241,7 +241,7 @@ class StartMenu(Popup):
         ]
         extra.insert(0 if looks_like_request else len(extra), ask)
         for icon_name, label, fn in extra:
-            b = theme.css(Gtk.Button(), "fs-row")
+            b = theme.css(Gtk.Button(focus_on_click=False), "fs-row")
             h = Gtk.Box(spacing=12)
             img = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.DND)
             img.set_pixel_size(24)
