@@ -60,7 +60,7 @@ class StartMenu(Popup):
         self.search.connect("activate", self._activate_first)
         body.pack_start(self.search, False, False, 0)
 
-        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=120)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.NONE)
         self.stack.set_size_request(-1, 470)
         body.pack_start(self.stack, True, True, 0)
         self.panel.pack_start(body, True, True, 0)
@@ -72,6 +72,20 @@ class StartMenu(Popup):
         self.stack.add_named(self.all, "all")
         self.results = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self.stack.add_named(self.results, "search")
+        GLib.timeout_add_seconds(2, self._prewarm)
+
+    def _prewarm(self):
+        """Do the slow first-time work (reading icons off disk, building the page, the click-catcher) just after
+        log-in, not on the first click of the Stoa button - noticeable on PCs with Stoa on a hard drive."""
+        from popup import Catcher
+        Catcher.shared()
+        self._home_sig = self._home_signature()
+        self._build_home()
+        self.home.show_all()
+        self.realize()
+        for a in apps.all_apps():
+            app_icon(a, 24)
+        return False
 
     # ---------------------------------------------------------------- building
     def _section(self, title, link=None, cb=None):
@@ -188,9 +202,17 @@ class StartMenu(Popup):
         return foot
 
     # ---------------------------------------------------------------- behaviour
+    def _home_signature(self):
+        return ([a.get_id() for a in apps.pins("start")], recent_files(), datetime.date.today())
+
     def on_open(self):
         self.search.set_text("")
-        self._build_home()
+        # Rebuilding the page (new widgets, icons, a fresh image for the graphics card) on every click made the
+        # menu slow to appear on real hardware. Only rebuild when the pins or recent files have changed.
+        sig = self._home_signature()
+        if sig != getattr(self, "_home_sig", None):
+            self._home_sig = sig
+            self._build_home()
         self.stack.set_visible_child_name("home")
 
     def after_show(self):
