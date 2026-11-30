@@ -2,7 +2,7 @@
 //! (wlr-foreign-toplevel-management) and Stoa Shell.
 //!
 //! stdout: one JSON object per line
-//!   {"ev":"update","id":3,"app_id":"thunar","title":"Home","active":true,"minimized":false,"maximized":false}
+//!   {"ev":"update","id":3,"app_id":"thunar","title":"Home","active":true,"minimized":false,"maximized":false,"fullscreen":false}
 //!   {"ev":"closed","id":3}
 //! stdin: commands, one per line: "activate <id>", "minimize <id>", "close <id>", "toggle <id>"
 use std::collections::HashMap;
@@ -24,6 +24,7 @@ struct Win {
     active: bool,
     minimized: bool,
     maximized: bool,
+    fullscreen: bool,
 }
 
 struct App {
@@ -106,12 +107,14 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for App {
                     w.active = false;
                     w.minimized = false;
                     w.maximized = false;
+                    w.fullscreen = false;
                     for c in state.chunks_exact(4) {
                         let v = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
                         match TlState::try_from(v) {
                             Ok(TlState::Activated) => w.active = true,
                             Ok(TlState::Minimized) => w.minimized = true,
                             Ok(TlState::Maximized) => w.maximized = true,
+                            Ok(TlState::Fullscreen) => w.fullscreen = true,
                             _ => {}
                         }
                     }
@@ -120,8 +123,8 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for App {
             E::Done => {
                 if let Some((_, w)) = st.wins.get(&id) {
                     emit(format!(
-                        "{{\"ev\":\"update\",\"id\":{id},\"app_id\":\"{}\",\"title\":\"{}\",\"active\":{},\"minimized\":{},\"maximized\":{}}}",
-                        esc(&w.app_id), esc(&w.title), w.active, w.minimized, w.maximized
+                        "{{\"ev\":\"update\",\"id\":{id},\"app_id\":\"{}\",\"title\":\"{}\",\"active\":{},\"minimized\":{},\"maximized\":{},\"fullscreen\":{}}}",
+                        esc(&w.app_id), esc(&w.title), w.active, w.minimized, w.maximized, w.fullscreen
                     ));
                 }
             }

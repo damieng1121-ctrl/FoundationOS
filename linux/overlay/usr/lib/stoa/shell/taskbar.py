@@ -174,6 +174,7 @@ class Taskbar(Gtk.Window):
 
     # ---------------------------------------------------------------- apps
     def refresh_apps(self):
+        self._follow_fullscreen()
         groups = self.windows.by_app()
         entries = []  # (desktop_app or None, key, [windows])
         used = set()
@@ -206,6 +207,17 @@ class Taskbar(Gtk.Window):
         for a, key, ws in entries:
             self.app_box.pack_start(self._app_button(a, key, ws), False, False, 0)
         self.app_box.show_all()
+
+    def _follow_fullscreen(self):
+        """Like Windows: when the active window is fullscreen (a game, a video), step behind it so it covers the
+        whole screen; come back on top as soon as anything else is active."""
+        fs = any(w.get("active") and w.get("fullscreen") and not w.get("minimized")
+                 for w in self.windows.wins.values())
+        if fs != getattr(self, "_behind", False):
+            self._behind = fs
+            GtkLayerShell.set_layer(self, GtkLayerShell.Layer.BOTTOM if fs else GtkLayerShell.Layer.TOP)
+            if fs:
+                self.tips.hide()
 
     @staticmethod
     def _title(a, key, ws):
