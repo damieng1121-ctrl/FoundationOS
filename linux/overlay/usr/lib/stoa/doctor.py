@@ -229,12 +229,38 @@ def check_crashes():
                  "warning", None, "Crash reports: " + ", ".join(os.path.basename(f) for f in recent[:5]))
 
 
-CHECKS = [check_flatpak_gl, check_graphics, check_restart, check_disk, check_packages, check_services, check_internet, check_audio, check_memory,
+def check_shell_crashes():
+    """The desktop/taskbar (Stoa Shell) is restarted by stoa-shell-keeper when it stops; say so if it happens often."""
+    path = os.path.expanduser("~/.cache/stoa/shell-crashes.log")
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    today = time.strftime("%Y-%m-%d")
+    n = sum(1 for ln in lines if ln.startswith(today))
+    if n == 0:
+        return None
+    last = ""
+    for name in ("shell-crash-last.log", "shell.log.1"):
+        try:
+            with open(os.path.expanduser("~/.cache/stoa/" + name)) as f:
+                last = "".join(f.readlines()[-15:])
+            break
+        except OSError:
+            continue
+    return Issue("shell-crashes", "The desktop stopped and restarted",
+                 f"The desktop and taskbar stopped {n} time{'s' if n != 1 else ''} today and came back by themselves. "
+                 "If it keeps happening, Stoa AI can read the log and look into why.", "warning", None,
+                 last.strip()[-900:])
+
+
+CHECKS = [check_flatpak_gl, check_shell_crashes, check_graphics, check_restart, check_disk, check_packages, check_services, check_internet, check_audio, check_memory,
           check_temperature, check_virus_signatures, check_crashes]
 NAMES = {"check_flatpak_gl": "Graphics for apps", "check_graphics": "Graphics", "check_restart": "Security updates", "check_disk": "Storage space", "check_packages": "Software updates", "check_services": "System services",
          "check_internet": "Internet", "check_audio": "Sound", "check_memory": "Memory",
          "check_temperature": "Temperature", "check_virus_signatures": "Virus protection",
-         "check_crashes": "App crashes"}
+         "check_crashes": "App crashes", "check_shell_crashes": "Desktop"}
 
 
 def run_checks():

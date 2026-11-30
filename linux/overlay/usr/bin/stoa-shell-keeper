@@ -1,0 +1,30 @@
+#!/bin/sh
+# Run the Stoa Shell (desktop, taskbar, menus) for the whole session and bring it straight back if it crashes.
+# What it printed before each crash is kept in ~/.cache/stoa/shell.log (and shell.log.1 for the one before),
+# so Stoa Doctor / Stoa AI / a bug report can see why.
+dir="${XDG_CACHE_HOME:-$HOME/.cache}/stoa"
+mkdir -p "$dir"
+log="$dir/shell.log"
+crashes=0
+window_start=$(date +%s)
+while :; do
+    [ -f "$log" ] && mv -f "$log" "$log.1"
+    echo "== stoa-shell started $(date '+%F %T') ==" > "$log"
+    PYTHONFAULTHANDLER=1 stoa-shell >> "$log" 2>&1
+    rc=$?
+    echo "== stoa-shell exited with $rc at $(date '+%F %T') ==" >> "$log"
+    # Session ending (compositor gone) or a clean exit: stop.
+    [ $rc -eq 0 ] && exit 0
+    [ -n "$WAYLAND_DISPLAY" ] && [ ! -S "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" ] && exit 0
+    now=$(date +%s)
+    if [ $((now - window_start)) -gt 120 ]; then crashes=0; window_start=$now; fi
+    crashes=$((crashes + 1))
+    echo "$(date '+%F %T') rc=$rc" >> "$dir/shell-crashes.log"
+    if [ $crashes -ge 5 ]; then
+        cp -f "$log" "$dir/shell-crash-last.log"
+        notify-send -u critical "Stoa desktop keeps stopping" \
+            "It stopped 5 times in 2 minutes. Ask Stoa AI to look at the desktop crash log, or restart the PC." 2>/dev/null
+        sleep 60; crashes=0; window_start=$(date +%s)
+    fi
+    sleep 1
+done

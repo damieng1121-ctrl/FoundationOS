@@ -945,6 +945,10 @@ class Agent:
             ("Memory", sh("free -h")),
             ("Busiest programs", sh("ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -8")),
             ("Network", f"{kind} {net}".strip() + f"; internet: {'working' if online == '204' else 'NOT reachable'}"),
+            ("Desktop (Stoa Shell) restarts today, and its last log",
+             sh("grep -c \"^$(date +%F)\" ~/.cache/stoa/shell-crashes.log 2>/dev/null; "
+                "tail -25 ~/.cache/stoa/shell-crash-last.log ~/.cache/stoa/shell.log.1 2>/dev/null | cut -c1-220") or "none"),
+            ("Session / graphics log", sh("tail -15 ~/.cache/stoa-session.log 2>/dev/null | cut -c1-200") or "none"),
             ("Temperatures", sh("cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | head -4 "
                                 "| awk '{printf \"%.0f°C \", $1/1000}'") or "not reported"),
         ]
