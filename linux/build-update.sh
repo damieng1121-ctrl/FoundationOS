@@ -130,6 +130,10 @@ if [ -d /usr/share/plymouth/themes/spinner ] && [ -f /usr/share/plymouth/themes/
   fi
 fi
 sysctl --system >/dev/null 2>&1 || true
+# Disk schedulers (/etc/udev/rules.d/60-stoa-iosched.rules): apply now, no restart needed.
+modprobe bfq >/dev/null 2>&1 || true
+udevadm control --reload >/dev/null 2>&1 || true
+udevadm trigger --subsystem-match=block --action=change >/dev/null 2>&1 || true
 # Security updates install by themselves (every edition).
 [ -f /etc/apt/apt.conf.d/20auto-upgrades ] || printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n' > /etc/apt/apt.conf.d/20auto-upgrades
 # NVIDIA: the display-mode setting (/etc/modprobe.d/stoa-nvidia.conf) must be in the start-up image too.

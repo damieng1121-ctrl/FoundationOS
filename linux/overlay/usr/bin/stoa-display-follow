@@ -12,13 +12,28 @@ while :; do
         wlr-randr --output X11-1 --custom-mode "$dims" >/dev/null 2>&1
       fi
     else
+      # The monitor's own ("preferred") resolution, at the highest refresh rate it offers for it: many 120/144 Hz
+      # screens list 60 Hz as preferred, which feels far less smooth than they can be.
       wlr-randr 2>/dev/null | awk '
-        /^[^ ]/ { if (name != "" && pref != "" && pref != cur) print name; name=$1; pref=""; cur="" }
-        /px/ && /preferred/ { pref=$1 }
-        /px/ && /current/   { cur=$1 }
-        END { if (name != "" && pref != "" && pref != cur) print name }' |
-      while read -r out; do
-        wlr-randr --output "$out" --preferred >/dev/null 2>&1
+        function flush() {
+          if (name == "" || pref == "") return
+          target = pref "@" best[pref] "Hz"
+          if (cur != target) print name, target
+        }
+        /^[^ ]/ { flush(); name=$1; pref=""; cur=""; delete best }
+        / px, / {
+          res=$1; hz=$3
+          if (!(res in best) || hz + 0 > best[res] + 0) best[res]=hz
+          if ($0 ~ /preferred/) pref=res
+          if ($0 ~ /current/) cur=res "@" hz "Hz"
+        }
+        END { flush() }' |
+      while read -r out mode; do
+        # Try each fast mode once per session: if the screen or cable can't take it, stay on what works.
+        tried="${XDG_RUNTIME_DIR:-/tmp}/stoa-mode-tried-$out"
+        [ "$(cat "$tried" 2>/dev/null)" = "$mode" ] && continue
+        echo "$mode" > "$tried"
+        wlr-randr --output "$out" --mode "$mode" >/dev/null 2>&1 || wlr-randr --output "$out" --preferred >/dev/null 2>&1
       done
     fi
   fi

@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Stoa Warm Start: after sign-in, quietly read the desktop and your pinned apps into memory.
+
+On a hard drive, the first open of each app is slow because its program and libraries are scattered across the
+disk. Reading them once, at the lowest disk priority while you aren't doing much yet, makes the first click as quick
+as the second. Skipped on SSDs (they're quick anyway) and when memory is short.
+
+  stoa-warm-start           wait a little, then warm up (run at sign-in)
+  stoa-warm-start --now     warm up straight away, saying what was read
+  stoa-warm-start --force   as --now, even on an SSD
+"""
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+LIMIT = 1500 * 1024 * 1024  # never read more than this
+CHUNK = 1 << 20
+
+
+def root_is_hdd():
+    try:
+        dev = os.stat("/").st_dev
+        node = f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}"
+        real = os.path.realpath(node)
+        for p in (real, os.path.dirname(real)):  # partition -> whole disk
+            q = os.path.join(p, "queue/rotational")
+            if os.path.exists(q):
+                return open(q).read().strip() == "1"
+    except OSError:
+        pass
+    return False
+
+
+def free_memory():
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+def pinned_ids():
+    ids = []
+    try:
+        data = json.load(open(os.path.expanduser("~/.config/stoa/pinned.json")))
+        for k in ("taskbar", "start"):
+            ids += data.get(k, [])
+    except (OSError, ValueError):
+        sys.path.insert(0, "/usr/lib/stoa/shell")
+        try:
+            import apps
+            ids = apps.DEFAULT_TASKBAR_PINS + apps.DEFAULT_START_PINS
+        except Exception:  # noqa: BLE001
+            pass
+    return list(dict.fromkeys(ids))
+
+
+def desktop_exec(desktop_id):
+    dirs = [os.path.expanduser("~/.local/share/applications"), "/usr/share/applications",
+            "/var/lib/flatpak/exports/share/applications",
+            os.path.expanduser("~/.local/share/flatpak/exports/share/applications")]
+    for d in dirs:
+        path = os.path.join(d, desktop_id)
+        if os.path.exists(path):
+            for line in open(path, errors="replace"):
+                if line.startswith("Exec="):
+                    return line[5:].strip()
+    return None
+
+
+def files_for(cmd):
+    """The program behind a desktop entry's Exec line, plus its libraries; Flatpak apps: their files."""
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return []
+    if argv and os.path.basename(argv[0]) == "flatpak":
+        app = next((a for a in argv[1:] if re.match(r"^[\w.-]+\.[\w.-]+\.[\w-]+$", a)), None)
+        if app:
+            for base in ("/var/lib/flatpak/app", os.path.expanduser("~/.local/share/flatpak/app")):
+                d = os.path.join(base, app, "current/active/files")
+                if os.path.isdir(d):
+                    return [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs
+                            if re.search(r"(\.so[.\d]*|/bin/[^/]+)$", os.path.join(r, f))]
+        return []
+    prog = next((a for a in argv if "=" not in a and a != "env"), None)
+    path = shutil.which(prog) if prog else None
+    if not path:
+        return []
+    path = os.path.realpath(path)
+    out = [path]
+    try:
+        ldd = subprocess.run(["ldd", path], capture_output=True, text=True, timeout=10).stdout
+        out += re.findall(r"=> (/\S+)", ldd)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    # Big apps keep most of their code next to the launcher (Chrome, Firefox, Steam, Electron apps).
+    d = os.path.dirname(path)
+    if d not in ("/usr/bin", "/bin", "/usr/local/bin", "/usr/sbin"):
+        out += [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if f.endswith((".so", ".pak", ".dat", ".bin"))]
+    return out
+
+
+def desktop_files():
+    out = glob.glob("/usr/lib/stoa/shell/*.py") + glob.glob("/usr/lib/stoa/shell/__pycache__/*")
+    out += glob.glob("/usr/share/icons/*/icon-theme.cache") + glob.glob("/var/cache/fontconfig/*")
+    out += glob.glob("/usr/share/applications/*.desktop")
+    for lib in ("libgtk-3.so.0", "libgtk-4.so.1", "libwebkit2gtk-4.1.so.0", "libLLVM*"):
+        out += glob.glob("/usr/lib/x86_64-linux-gnu/" + lib)
+    return out
+
+
+def warm(paths, verbose=False):
+    total, seen = 0, set()
+    for p in paths:
+        if p in seen or not os.path.isfile(p):
+            continue
+        seen.add(p)
+        try:
+            with open(p, "rb", buffering=0) as f:
+                while total < LIMIT:
+                    b = f.read(CHUNK)
+                    if not b:
+                        break
+                    total += len(b)
+        except OSError:
+            continue
+        if total >= LIMIT:
+            break
+    if verbose:
+        print(f"Warmed {len(seen)} files, {total // (1024 * 1024)} MB.")
+    return total
+
+
+def main():
+    args = sys.argv[1:]
+    now = "--now" in args or "--force" in args
+    if "--force" not in args and not root_is_hdd():
+        if now:
+            print("Stoa is on an SSD: apps already open quickly, nothing to do (use --force to warm anyway).")
+        return
+    if not now:
+        time.sleep(25)  # let sign-in finish first
+    if free_memory() < 2 * LIMIT:
+        if now:
+            print("Not enough free memory to warm apps without slowing other things down.")
+        return
+    try:
+        os.nice(19)
+        subprocess.run(["ionice", "-c3", "-p", str(os.getpid())], check=False)  # only use the disk when it's idle
+    except OSError:
+        pass
+    paths = desktop_files()
+    for i in pinned_ids():
+        cmd = desktop_exec(i)
+        if cmd:
+            paths += files_for(cmd)
+    warm(paths, verbose=now)
+
+
+if __name__ == "__main__":
+    main()

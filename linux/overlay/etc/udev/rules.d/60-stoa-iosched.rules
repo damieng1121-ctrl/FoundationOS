@@ -1,0 +1,9 @@
+# Stoa: pick the disk scheduler that keeps the desktop responsive for each kind of drive.
+# Hard drives (and SD cards / eMMC): BFQ gives the program you're using priority over background copying,
+# updates and indexing, so the desktop stays usable while a hard drive is busy.
+ACTION=="add|change", KERNEL=="sd[a-z]*|hd[a-z]*", ATTR{queue/rotational}=="1", ATTR{queue/scheduler}="bfq"
+ACTION=="add|change", KERNEL=="mmcblk[0-9]*", ATTR{queue/scheduler}="bfq"
+# SATA SSDs: mq-deadline keeps reads (what you're waiting for) ahead of writes.
+ACTION=="add|change", KERNEL=="sd[a-z]*", ATTR{queue/rotational}=="0", ATTR{queue/scheduler}="mq-deadline"
+# NVMe SSDs are fast enough to need no scheduler at all.
+ACTION=="add|change", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/scheduler}="none"
