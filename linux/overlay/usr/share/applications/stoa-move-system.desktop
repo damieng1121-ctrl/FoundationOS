@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Move Stoa to another drive
+GenericName=Move to a new SSD
+Comment=Copy Stoa with all your apps, settings and files to a faster drive - no reinstall
+Exec=stoa-move-system
+Icon=drive-harddisk
+Terminal=false
+Categories=System;Settings;
+Keywords=move;ssd;clone;copy;drive;disk;migrate;upgrade;transfer;hard drive;

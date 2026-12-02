@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""Move an installed Stoa to another drive, with everything in it (apps, settings, files), without reinstalling.
+
+Run as root from the Stoa USB stick (Stoa can't safely copy itself while it's running). The GUI is stoa-move-system.
+
+  move-system scan                         JSON: Stoa installs found, and drives they could move to
+  move-system move SOURCE_ROOT TARGET_DISK  copy the Stoa install on partition SOURCE_ROOT to the whole disk TARGET_DISK
+                                           (TARGET_DISK is wiped), make it start from there. Progress: JSON lines.
+  move-system move ... --dry-run           check everything, change nothing
+
+The original drive is not changed: if anything goes wrong, the PC still starts from it as before.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+EFI_SIZE_MIB = 512
+SPARE = 2 * 1024 ** 3        # room to spare on the new drive beyond what's used now
+ROOT_GUID = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+
+
+def out(**kw):
+    print(json.dumps(kw), flush=True)
+
+
+def run(*cmd, check=True, **kw):
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd[:3])}: {(r.stderr or r.stdout).strip()[-400:]}")
+    return r.stdout
+
+
+def lsblk():
+    data = json.loads(run("lsblk", "-J", "-b", "-o",
+                          "NAME,PATH,TYPE,SIZE,FSTYPE,LABEL,UUID,PARTUUID,MOUNTPOINT,MODEL,ROTA,TRAN,RM,PKNAME,FSUSED"))
+    devs = data.get("blockdevices", [])
+    for d, _ in walk(devs):  # lsblk relies on udev's records; ask the drive directly where those are missing
+        if d.get("type") == "part" and not d.get("fstype"):
+            r = subprocess.run(["blkid", "-p", "-s", "TYPE", "-s", "LABEL", "-o", "export", d["path"]],
+                               capture_output=True, text=True)
+            kv = dict(ln.split("=", 1) for ln in r.stdout.splitlines() if "=" in ln)
+            d["fstype"], d["label"] = kv.get("TYPE", "").lower() or None, d.get("label") or kv.get("LABEL")
+    return devs
+
+
+def is_disk(d):
+    # Loop devices stand in for drives only when testing (STOA_MOVE_TEST=1).
+    return d.get("type") == "disk" or (d.get("type") == "loop" and bool(os.environ.get("STOA_MOVE_TEST")))
+
+
+def walk(devs, parent=None):
+    for d in devs:
+        yield d, parent
+        yield from walk(d.get("children") or [], d if is_disk(d) else parent)
+
+
+def disk_of(path):
+    """Whole-disk device holding a partition / filesystem path."""
+    real = os.path.realpath(path)
+    for d, parent in walk(lsblk()):
+        if d.get("path") == real:
+            return parent["path"] if parent else d["path"]
+    return None
+
+
+def mounted_source(path):
+    r = subprocess.run(["findmnt", "-n", "-o", "SOURCE", "--target", path], capture_output=True, text=True)
+    return r.stdout.strip().split("[")[0] or None
+
+
+def protected_disks():
+    """Disks that must never be offered as a target: the USB stick Stoa is running from, the running system."""
+    out_ = set()
+    for mp in ("/", "/cdrom", "/run/live/medium", "/isodevice"):
+        if os.path.ismount(mp) or mp == "/":
+            src = mounted_source(mp)
+            if src and src.startswith("/dev/"):
+                d = disk_of(src)
+                if d:
+                    out_.add(d)
+    return out_
+
+
+def read_fstab(root):
+    entries = []
+    try:
+        for line in open(os.path.join(root, "etc/fstab")):
+            s = line.split("#", 1)[0].split()
+            if len(s) >= 3:
+                entries.append({"spec": s[0], "mnt": s[1], "fs": s[2], "line": line})
+    except OSError:
+        pass
+    return entries
+
+
+def resolve_spec(spec):
+    """UUID=..., PARTUUID=..., LABEL=... or /dev/... -> device path (or None)."""
+    if spec.startswith("/dev/"):
+        return os.path.realpath(spec) if os.path.exists(spec) else None
+    m = re.match(r"(UUID|PARTUUID|LABEL)=\"?([^\"]+)\"?$", spec)
+    if not m:
+        return None
+    r = subprocess.run(["blkid", "-t", f"{m.group(1)}={m.group(2)}", "-o", "device"], capture_output=True, text=True)
+    return r.stdout.split("\n")[0].strip() or None
+
+
+class Mounted:
+    def __init__(self, dev, ro=True, fs=None):
+        self.dev, self.ro, self.fs = dev, ro, fs
+        self.dir = tempfile.mkdtemp(prefix="stoa-move-")
+
+    def __enter__(self):
+        opts = ["-o", "ro"] if self.ro else []
+        if self.fs:
+            opts += ["-t", self.fs]
+        run("mount", *opts, self.dev, self.dir)
+        return self.dir
+
+    def __exit__(self, *_):
+        subprocess.run(["umount", "-R", self.dir], capture_output=True)
+        try:
+            os.rmdir(self.dir)
+        except OSError:
+            pass
+
+
+def is_stoa(root):
+    try:
+        txt = open(os.path.join(root, "etc/os-release")).read()
+    except OSError:
+        return None
+    # (Early test builds were called Foundation OS.)
+    if not os.path.exists(os.path.join(root, "boot")) or not any(
+            os.path.exists(os.path.join(root, "usr/lib", n)) for n in ("stoa", "foundation")):
+        return None
+    m = re.search(r'^PRETTY_NAME="?([^"\n]+)', txt, re.M)
+    return m.group(1) if m else "Stoa"
+
+
+def used_bytes(root, fstab):
+    st = os.statvfs(root)
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    for e in fstab:  # a separate /boot counts too
+        if e["mnt"] == "/boot":
+            dev = resolve_spec(e["spec"])
+            if dev:
+                try:
+                    with Mounted(dev) as b:
+                        st = os.statvfs(b)
+                        used += (st.f_blocks - st.f_bfree) * st.f_frsize
+                except RuntimeError:
+                    pass
+    return used
+
+
+def scan():
+    devs = lsblk()
+    protected = protected_disks()
+    installs = []
+    for d, parent in walk(devs):
+        if d.get("type") not in ("part", "disk") or d.get("fstype") not in ("ext4", "btrfs", "xfs"):
+            continue
+        if d.get("mountpoint") == "/":
+            continue
+        try:
+            with Mounted(d["path"]) as root:
+                name = is_stoa(root)
+                if not name:
+                    continue
+                fstab = read_fstab(root)
+                encrypted = os.path.exists(os.path.join(root, "etc/crypttab")) and any(
+                    ln.split("#")[0].strip() for ln in open(os.path.join(root, "etc/crypttab")))
+                parts = {e["mnt"]: resolve_spec(e["spec"]) for e in fstab if e["mnt"] in ("/boot", "/boot/efi")}
+                installs.append({"root": d["path"], "name": name, "disk": parent["path"] if parent else d["path"],
+                                 "disk_model": (parent or d).get("model") or "", "used": used_bytes(root, fstab),
+                                 "boot": parts.get("/boot"), "efi": parts.get("/boot/efi"),
+                                 "encrypted": encrypted, "label": d.get("label") or ""})
+        except (RuntimeError, OSError):
+            continue
+    source_disks = {i["disk"] for i in installs}
+    disks = []
+    for d in devs:
+        skip = r"/dev/(zram|sr|ram)" if os.environ.get("STOA_MOVE_TEST") else r"/dev/(loop|zram|sr|ram)"
+        if not is_disk(d) or re.match(skip, d.get("path", "")):
+            continue
+        contents = []
+        for c, _ in walk(d.get("children") or []):
+            if c is d or c.get("type") != "part":
+                continue
+            contents.append({"name": c["path"], "fstype": c.get("fstype") or "", "label": c.get("label") or "",
+                             "size": int(c.get("size") or 0), "used": int(c["fsused"]) if c.get("fsused") else None,
+                             "mounted": c.get("mountpoint")})
+        disks.append({"path": d["path"], "model": (d.get("model") or "").strip(), "size": int(d.get("size") or 0),
+                      "kind": "NVMe SSD" if d.get("tran") == "nvme" else "USB drive" if d.get("tran") == "usb"
+                      else "HDD" if d.get("rota") in (True, "1", 1) else "SSD",
+                      "contents": contents, "protected": d["path"] in protected,
+                      "holds_stoa": d["path"] in source_disks})
+    return {"installs": installs, "disks": disks,
+            "uefi": os.path.isdir("/sys/firmware/efi") or bool(os.environ.get("STOA_MOVE_TEST_UEFI"))}
+
+
+# ------------------------------------------------------------------------------------------------- moving
+
+def part_path(disk, n):
+    return f"{disk}p{n}" if re.search(r"\d$", disk) else f"{disk}{n}"
+
+
+def wait_for(path, timeout=15):
+    end = time.time() + timeout
+    while time.time() < end:
+        if os.path.exists(path):
+            return True
+        subprocess.run(["udevadm", "settle"], capture_output=True)
+        time.sleep(0.3)
+    return os.path.exists(path)
+
+
+def rsync(src, dst, start, span, label, excludes=()):
+    """Copy src/ to dst/ with every attribute, reporting progress between start and start+span percent."""
+    cmd = ["rsync", "-aHAXS", "--numeric-ids", "--one-file-system", "--info=progress2", "--no-inc-recursive"]
+    for e in excludes:
+        cmd += ["--exclude", e]
+    p = subprocess.Popen(cmd + [src.rstrip("/") + "/", dst.rstrip("/") + "/"], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, bufsize=1)
+    buf, last = "", 0
+    while True:
+        ch = p.stdout.read(1)
+        if not ch:
+            break
+        if ch in "\r\n":
+            m = re.search(r"(\d+)%", buf)
+            if m:
+                pct = start + span * int(m.group(1)) / 100
+                if pct - last >= 0.5:
+                    last = pct
+                    out(progress=round(pct, 1), step=label)
+            buf = ""
+        else:
+            buf += ch
+    err = p.stderr.read()
+    rc = p.wait()
+    if rc not in (0, 24):  # 24: some files vanished while copying - fine (caches)
+        raise RuntimeError(f"Copying failed (rsync {rc}): {err.strip()[-400:]}")
+
+
+def rewrite_fstab(dst, root_uuid, efi_uuid, old_devs):
+    path = os.path.join(dst, "etc/fstab")
+    lines = open(path).read().splitlines(True) if os.path.exists(path) else []
+    new = ["# Stoa moved to this drive on " + time.strftime("%Y-%m-%d") + " by stoa-move-system.\n",
+           f"UUID={root_uuid}  /          ext4  defaults,noatime  0 1\n",
+           f"UUID={efi_uuid}  /boot/efi  vfat  umask=0077  0 1\n"]
+    for line in lines:
+        s = line.split("#", 1)[0].split()
+        if len(s) >= 3:
+            dev = resolve_spec(s[0])
+            if s[1] in ("/", "/boot", "/boot/efi") or (s[2] == "swap" and dev in old_devs) or \
+                    (dev and dev in old_devs and s[1].startswith("/")):
+                new.append("# (old drive) " + line)  # these now live on the new drive, or belonged to the old one
+                continue
+        new.append(line)
+    open(path, "w").writelines(new)
+
+
+def bind_chroot(dst):
+    for d in ("dev", "dev/pts", "proc", "sys", "run"):
+        os.makedirs(os.path.join(dst, d), exist_ok=True)
+        run("mount", "--bind", "/" + d, os.path.join(dst, d))
+    efivars = "/sys/firmware/efi/efivars"
+    if os.path.isdir(efivars):
+        subprocess.run(["mount", "-t", "efivarfs", "efivarfs", os.path.join(dst, efivars.lstrip("/"))],
+                       capture_output=True)
+
+
+def chroot(dst, *cmd, check=True):
+    env = dict(os.environ, PATH="/usr/sbin:/usr/bin:/sbin:/bin", DEBIAN_FRONTEND="noninteractive")
+    return run("chroot", dst, *cmd, check=check, env=env)
+
+
+def move(source_root, target, dry_run=False):
+    info = scan()
+    src = next((i for i in info["installs"] if i["root"] == os.path.realpath(source_root)), None)
+    if not src:
+        raise RuntimeError(f"{source_root} doesn't hold a Stoa install.")
+    disk = next((d for d in info["disks"] if d["path"] == os.path.realpath(target)), None)
+    if not disk:
+        raise RuntimeError(f"{target} isn't a drive on this PC.")
+    if disk["protected"]:
+        raise RuntimeError("That's the drive Stoa is running from right now - pick another.")
+    if disk["path"] == src["disk"] or disk["path"] in {disk_of(p) for p in (src["boot"], src["efi"]) if p}:
+        raise RuntimeError("That drive holds the Stoa install being moved - pick another.")
+    if src["encrypted"]:
+        raise RuntimeError("This Stoa install uses drive encryption, which moving doesn't support yet.")
+    if any(c["mounted"] for c in disk["contents"]):
+        raise RuntimeError("Something on that drive is open. Close it (or restart from the USB stick) and try again.")
+    need = src["used"] + SPARE + EFI_SIZE_MIB * 1024 ** 2
+    if disk["size"] < need:
+        raise RuntimeError(f"That drive is too small: Stoa needs {need / 1e9:.0f} GB, the drive has "
+                           f"{disk['size'] / 1e9:.0f} GB.")
+    out(progress=0, step="Checked: ready to move" + (" (trial run, nothing changed)" if dry_run else ""))
+    if dry_run:
+        out(done=True, dry_run=True)
+        return
+
+    t = disk["path"]
+    # 1. Partition: BIOS boot (for PCs started in legacy mode), EFI system partition, and Stoa.
+    out(progress=1, step="Preparing the new drive")
+    for c in disk["contents"]:
+        subprocess.run(["wipefs", "-a", c["name"]], capture_output=True)
+    run("wipefs", "-a", t)
+    run("sgdisk", "--zap-all", t, check=False)
+    run("sgdisk", "-n", "1:1M:+1M", "-t", "1:EF02", "-c", "1:BIOS boot",
+        "-n", f"2:0:+{EFI_SIZE_MIB}M", "-t", "2:EF00", "-c", "2:EFI system",
+        "-n", "3:0:0", "-t", f"3:{ROOT_GUID}", "-c", "3:Stoa", t)
+    for cmd in (["partprobe", t], ["partx", "-u", t], ["partx", "-a", t]):  # tell the system about the new layout
+        try:
+            subprocess.run(cmd, capture_output=True)
+        except OSError:
+            continue
+    efi_dev, root_dev = part_path(t, 2), part_path(t, 3)
+    if not (wait_for(efi_dev) and wait_for(root_dev)):
+        raise RuntimeError("The new partitions didn't appear. Restart from the USB stick and try again.")
+    run("mkfs.vfat", "-F", "32", "-n", "STOA-EFI", efi_dev)
+    run("mkfs.ext4", "-F", "-q", "-L", "stoa", root_dev)
+    root_uuid = run("blkid", "-s", "UUID", "-o", "value", root_dev).strip()
+    efi_uuid = run("blkid", "-s", "UUID", "-o", "value", efi_dev).strip()
+
+    # 2. Copy.
+    old_devs = {p for p in (src["root"], src["boot"], src["efi"]) if p}
+    for d, parent in walk(lsblk()):  # every partition on the old drive (e.g. its swap) belongs to it
+        if parent and parent["path"] == src["disk"]:
+            old_devs.add(d["path"])
+    with Mounted(src["root"]) as s, Mounted(root_dev, ro=False) as dst:
+        excludes = ["/proc/*", "/sys/*", "/dev/*", "/run/*", "/tmp/*", "/mnt/*", "/media/*", "/lost+found",
+                    "/swapfile", "/swap.img", "/var/cache/apt/archives/*.deb", "/boot/efi/*"]
+        rsync(s, dst, 2, 88 if not src["boot"] else 80, "Copying Stoa (apps, settings and files)", excludes)
+        if src["boot"]:
+            with Mounted(src["boot"]) as b:
+                os.makedirs(os.path.join(dst, "boot"), exist_ok=True)
+                rsync(b, os.path.join(dst, "boot"), 82, 8, "Copying start-up files", ["/efi/*", "/lost+found"])
+        # A swap file the old install used is recreated rather than copied (it held nothing worth keeping).
+        for swap in ("swapfile", "swap.img"):
+            if os.path.exists(os.path.join(s, swap)):
+                size = os.path.getsize(os.path.join(s, swap))
+                subprocess.run(["fallocate", "-l", str(size), os.path.join(dst, swap)], capture_output=True)
+                os.chmod(os.path.join(dst, swap), 0o600)
+                subprocess.run(["mkswap", os.path.join(dst, swap)], capture_output=True)
+
+        # 3. Point the copy at its new home.
+        out(progress=91, step="Setting up the new drive to start Stoa")
+        rewrite_fstab(dst, root_uuid, efi_uuid, old_devs)
+        resume = os.path.join(dst, "etc/initramfs-tools/conf.d/resume")
+        if os.path.exists(resume):
+            open(resume, "w").write("RESUME=none\n")
+        os.makedirs(os.path.join(dst, "boot/efi"), exist_ok=True)
+        uefi = info["uefi"]
+        r = subprocess.run(["mount", efi_dev, os.path.join(dst, "boot/efi")], capture_output=True, text=True)
+        if r.returncode != 0 and uefi:  # needed to start on UEFI PCs; on legacy ones it's only kept for later
+            raise RuntimeError("Couldn't open the new start-up partition: " + r.stderr.strip()[-300:])
+        bind_chroot(dst)
+        if uefi:
+            # A named start-up entry (made first in the start-up order) plus the fallback path every PC looks for,
+            # so the new drive starts even if the PC forgets the entry.
+            named = subprocess.run(["chroot", dst, "grub-install", "--target=x86_64-efi", "--efi-directory=/boot/efi",
+                                    "--bootloader-id=stoa", "--recheck"], capture_output=True, text=True)
+            fallback = subprocess.run(["chroot", dst, "grub-install", "--target=x86_64-efi",
+                                       "--efi-directory=/boot/efi", "--bootloader-id=stoa", "--removable",
+                                       "--no-nvram"], capture_output=True, text=True)
+            if named.returncode != 0 and fallback.returncode != 0:
+                raise RuntimeError("Couldn't set up start-up on the new drive: " +
+                                   (named.stderr or fallback.stderr).strip()[-300:])
+            if named.returncode != 0:  # some PCs won't let a start-up entry be added; the fallback path still works
+                out(progress=93, step="Start-up entry not added (the PC refused); the new drive will still start",
+                    note="nvram")
+        # Legacy (BIOS) start-up too, where the tools are installed: harmless on UEFI PCs.
+        if os.path.isdir(os.path.join(dst, "usr/lib/grub/i386-pc")):
+            r = subprocess.run(["chroot", dst, "grub-install", "--target=i386-pc", t], capture_output=True, text=True)
+            if r.returncode != 0 and not uefi:
+                raise RuntimeError("Couldn't set up start-up on the new drive: " + r.stderr.strip()[-300:])
+        elif not uefi:
+            raise RuntimeError("This PC starts in legacy (BIOS) mode, and this Stoa can't set that up on a new drive.")
+        out(progress=94, step="Updating the start-up image")
+        chroot(dst, "update-initramfs", "-u", "-k", "all")
+        out(progress=98, step="Updating the start-up menu")
+        # The start-up menu names Stoa's drive by its ID only if /dev/disk/by-uuid knows it (udev makes these links
+        # a moment after formatting; make sure, or it falls back to a name like /dev/sdb3 that can change).
+        for uuid, dev in ((root_uuid, root_dev), (efi_uuid, efi_dev)):
+            link = f"/dev/disk/by-uuid/{uuid}"
+            if not os.path.exists(link):
+                os.makedirs("/dev/disk/by-uuid", exist_ok=True)
+                try:
+                    os.symlink(os.path.relpath(dev, "/dev/disk/by-uuid"), link)
+                except OSError:
+                    pass
+        chroot(dst, "update-grub")
+        subprocess.run(["sync"])
+    out(progress=100, step="Done", done=True, uefi=info["uefi"], target_model=disk["model"], target=t)
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit("move-system must run as root (it's started by stoa-move-system).")
+    a = sys.argv[1:]
+    try:
+        if a[:1] == ["scan"]:
+            print(json.dumps(scan(), indent=1))
+        elif a[:1] == ["move"] and len(a) >= 3:
+            move(a[1], a[2], dry_run="--dry-run" in a)
+        else:
+            sys.exit(__doc__)
+    except RuntimeError as e:
+        out(error=str(e))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
