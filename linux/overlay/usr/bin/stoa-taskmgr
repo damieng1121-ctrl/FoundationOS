@@ -1612,14 +1612,15 @@ def gui(page):
         def _show(self, results):
             for c in self.list.get_children():
                 c.destroy()
-            problems = [i for _n, i in results if i]
+            problems = [i for _n, i in results if i and i["severity"] != "tip"]
             self.summary.set_text("Everything looks good." if not problems else
                                   f"{len(problems)} thing{'s' if len(problems) > 1 else ''} need{'' if len(problems) > 1 else 's'} "
                                   "attention.")
             for name, issue in sorted(results, key=lambda r: r[1] is None):
                 card = ui.css(Gtk.Box(spacing=12), "f-card")
-                icon = "emblem-ok-symbolic" if not issue else ("dialog-error-symbolic" if issue["severity"] == "problem"
-                                                               else "dialog-warning-symbolic")
+                icon = "emblem-ok-symbolic" if not issue else {"problem": "dialog-error-symbolic",
+                                                              "tip": "dialog-information-symbolic"}.get(
+                    issue["severity"], "dialog-warning-symbolic")
                 img = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.DND)
                 card.pack_start(img, False, False, 0)
                 vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)

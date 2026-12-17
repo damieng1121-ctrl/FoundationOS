@@ -29,11 +29,18 @@ jobs:
         with:
           fetch-depth: 0  # the version number counts commits
 
+      - name: Cache the graphics engine build
+        uses: actions/cache@v4
+        with:
+          path: linux/work/compositor
+          key: compositor-${{ hashFiles('linux/build-compositor.sh') }}
+
       - name: Build update package
         env:
           STOA_SIGNING_KEY: ${{ secrets.STOA_SIGNING_KEY }}  # puts the public key in the package
         run: |
-          sudo apt-get update && sudo apt-get install -y python3-pip cmake g++ glslc libvulkan-dev spirv-headers
+          sudo apt-get update && sudo apt-get install -y python3-pip cmake g++ glslc libvulkan-dev spirv-headers \
+            $(./linux/build-compositor.sh --deps)
           ./linux/build-update.sh
           ls -lh linux/out
 
@@ -103,7 +110,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y mmdebstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin mtools python3-pip \
-            cmake g++ glslc libvulkan-dev spirv-headers
+            cmake g++ glslc libvulkan-dev spirv-headers $(./linux/build-compositor.sh --deps)
+
+      - name: Cache the graphics engine build
+        uses: actions/cache@v4
+        with:
+          path: linux/work/compositor
+          key: compositor-${{ hashFiles('linux/build-compositor.sh') }}
 
       - name: Fetch the latest Stoa kernel
         env:

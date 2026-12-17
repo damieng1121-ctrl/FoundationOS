@@ -60,6 +60,7 @@ fi
 install -D -m 0755 "$bin" "$STAGE/usr/lib/stoa/stoa-toplevels"
 
 "$HERE/build-llama.sh" "$STAGE/usr/lib/stoa/llama"   # Stoa AI Local engine
+"$HERE/build-compositor.sh" "$STAGE/usr/lib/stoa/compositor"   # the new graphics engine (Settings > Display)
 
 log "Adding Stoa AI libraries"
 python3 -m pip install --quiet --no-cache-dir --disable-pip-version-check \
@@ -82,7 +83,7 @@ Architecture: amd64
 Maintainer: Stoa <stoa@localhost>
 Installed-Size: ${size}
 Depends: python3 (>= 3.12), python3-gi, python3-gi-cairo, python3-yaml, gir1.2-gtk-3.0,
- gir1.2-gtklayershell-0.1, gir1.2-webkit2-4.1, labwc, foot, thunar, grim, slurp, swaylock,
+ gir1.2-gtklayershell-0.1, gir1.2-webkit2-4.1, labwc, xwayland, foot, thunar, grim, slurp, swaylock,
  wl-clipboard, wlr-randr, libnotify-bin, xdg-utils, flatpak, mesa-vulkan-drivers, gamemode,
  ubuntu-drivers-common, libsdl2-2.0-0, libopengl0, cups, cups-browsed, cups-filters, ipp-usb,
  avahi-daemon, libnss-mdns, system-config-printer, simple-scan, sane-airscan,
@@ -154,8 +155,31 @@ if [ ! -e /var/lib/stoa/security-defaults ]; then
   mkdir -p /var/lib/stoa && touch /var/lib/stoa/security-defaults
 fi
 glib-compile-schemas /usr/share/glib-2.0/schemas 2>/dev/null || true
+# Memory setting (/usr/lib/tmpfiles.d/stoa-memory.conf): apply now, no restart needed.
+systemd-tmpfiles --create stoa-memory.conf >/dev/null 2>&1 || true
+# Precompile Stoa's Python and the libraries it bundles. People can't write to /usr/lib/stoa, so without this
+# every Stoa app recompiles its code each time it starts (Stoa AI: about 2 seconds more). Bytecode left over
+# from files an earlier version had is removed first; unchanged files aren't compiled again.
+python3 - >/dev/null 2>&1 <<'PY' || true
+import os
+for d, _dirs, files in os.walk("/usr/lib/stoa"):
+    if os.path.basename(d) == "__pycache__":
+        for f in files:
+            if not os.path.exists(os.path.join(os.path.dirname(d), f.split(".")[0] + ".py")):
+                os.remove(os.path.join(d, f))
+PY
+python3 -m compileall -q -j0 /usr/lib/stoa >/dev/null 2>&1 || true
 echo
 echo "Stoa is updated to $(cat /usr/share/stoa/VERSION). Sign out and back in to use the new version."
+EOF
+
+cat > "$STAGE/DEBIAN/prerm" <<'EOF'
+#!/bin/sh
+set -e
+# The Python bytecode postinst made: remove it so dpkg can remove Stoa's folders cleanly.
+if [ "$1" = remove ]; then
+  find /usr/lib/stoa -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
+fi
 EOF
 
 cat > "$STAGE/DEBIAN/postrm" <<EOF
@@ -169,7 +193,7 @@ if [ "\$1" = remove ] || [ "\$1" = purge ]; then
   dpkg-divert --package stoa-desktop --remove --rename --divert "\$P.stoa-disabled" "\$P" >/dev/null 2>&1 || true
 fi
 EOF
-chmod 0755 "$STAGE"/DEBIAN/{preinst,postinst,postrm}
+chmod 0755 "$STAGE"/DEBIAN/{preinst,postinst,prerm,postrm}
 
 mkdir -p "$OUT"
 dpkg-deb --root-owner-group -Zxz --build "$STAGE" "$OUT/$PKG" >/dev/null

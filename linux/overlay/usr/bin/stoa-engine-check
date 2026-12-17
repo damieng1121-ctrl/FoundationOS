@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""First sign-in on Stoa's new graphics engine: ask whether everything on screen works.
+
+  Keep it  -> the new engine stays on.
+  Go back  -> back to the standard engine: signs out, and the next sign-in uses it.
+  No answer within 30 seconds (say the screen is black, so nobody can see this) -> the same as Go back, but the
+              setting stays on and Stoa Doctor explains, so it can be tried again later.
+
+Started from labwc's autostart; does nothing unless this session is a new-engine trial.
+"""
+import os
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, "/usr/lib/stoa")
+import sessionenv  # noqa: E402
+
+SECONDS = 30
+
+if sessionenv.engine_state() != "trying" or sessionenv.engine_running() != "new":
+    sys.exit(0)
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import GLib, Gtk, GtkLayerShell  # noqa: E402
+
+import stoa_ui as ui  # noqa: E402
+
+
+def sign_out():
+    subprocess.Popen(["labwc", "--exit"])
+    Gtk.main_quit()
+
+
+def keep(*_):
+    sessionenv.set_engine_state("ok")
+    Gtk.main_quit()
+
+
+def go_back(*_):
+    sessionenv.set_engine(False)
+    sign_out()
+
+
+def no_answer():
+    sessionenv.set_engine_state("failed not-confirmed")
+    try:  # keep this session's log for Stoa Doctor and Stoa AI (the next sign-in starts a fresh one)
+        shutil.copyfile(os.path.join(sessionenv.CACHE, "stoa-session.log"), sessionenv.ENGINE_LOG)
+    except OSError:
+        pass
+    sign_out()
+
+
+ui.apply_css()
+win = Gtk.Window(title="New graphics engine")
+visual = win.get_screen().get_rgba_visual()  # see-through around the rounded card
+if visual:
+    win.set_visual(visual)
+win.set_app_paintable(True)
+win.set_name("engine-check")
+provider = Gtk.CssProvider()
+provider.load_from_data(b"#engine-check { background-color: transparent; }")
+Gtk.StyleContext.add_provider_for_screen(win.get_screen(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+GtkLayerShell.init_for_window(win)
+GtkLayerShell.set_namespace(win, "stoa-engine-check")
+GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)  # above everything, full-screen apps included
+GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+
+card = ui.css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10), "f-panel")
+card.set_border_width(22)
+card.set_size_request(460, -1)
+card.pack_start(ui.css(Gtk.Label(label="Is everything working?", xalign=0), "f-title"), False, False, 0)
+card.pack_start(ui.css(Gtk.Label(
+    label="You're trying Stoa's new graphics engine. If the screen, the pointer and your windows all look "
+          "right, keep it.\n\nIf anything looks wrong, go back: Stoa signs you out and uses the standard engine "
+          "when you sign back in.", xalign=0, wrap=True, max_width_chars=52), "f-subtitle"), False, False, 0)
+countdown = ui.css(Gtk.Label(xalign=0), "f-muted")
+card.pack_start(countdown, False, False, 4)
+row = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+back = ui.css(Gtk.Button(label="Go back"), "f-ghost")
+back.connect("clicked", go_back)
+ok = ui.css(Gtk.Button(label="Keep it"), "f-primary")
+ok.connect("clicked", keep)
+ok.set_can_default(True)
+row.pack_start(back, False, False, 0)
+row.pack_start(ok, False, False, 0)
+card.pack_start(row, False, False, 0)
+win.add(card)
+
+left = [SECONDS]
+
+
+def tick():
+    if left[0] <= 0:
+        no_answer()
+        return False
+    countdown.set_text(f"Going back automatically in {left[0]} second{'s' if left[0] != 1 else ''}.")
+    left[0] -= 1
+    return True
+
+
+tick()
+GLib.timeout_add_seconds(1, tick)
+
+
+def on_key(_win, event):
+    # Enter presses the focused button (Keep it, unless Tab moved to Go back). Done here because GTK's own
+    # key binding doesn't always fire on this kind of window.
+    focus = win.get_focus()
+    if event.keyval in (0xff0d, 0xff8d) and isinstance(focus, Gtk.Button):
+        focus.clicked()
+        return True
+    return False
+
+
+def reclaim_keyboard(*_):
+    # The desktop and taskbar start alongside this and can take the keyboard as their windows appear:
+    # ask for it again (only while the question is open).
+    def again():
+        GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.NONE)
+        GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+        ok.grab_focus()
+        return False
+    GLib.timeout_add(300, again)
+    return False
+
+
+win.set_default(ok)
+win.connect("map-event", lambda *_: ok.grab_focus())
+win.connect("key-press-event", on_key)
+win.connect("focus-out-event", reclaim_keyboard)
+win.show_all()
+Gtk.main()

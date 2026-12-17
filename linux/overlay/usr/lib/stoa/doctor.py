@@ -33,7 +33,9 @@ def _human(n):
 
 
 class Issue(dict):
-    """id, title (short), detail (plain words), severity (warning|problem), fix_label (None = ask Stoa AI)."""
+    """id, title (short), detail (plain words), severity (warning|problem|tip), fix_label (None = ask Stoa AI).
+
+    A tip is a suggestion, not a problem: it shows in Health but never pops up a notification."""
 
     def __init__(self, id, title, detail, severity="warning", fix_label=None, ai_context=""):
         super().__init__(id=id, title=title, detail=detail, severity=severity, fix_label=fix_label,
@@ -189,6 +191,41 @@ def check_graphics():
                  open(flag).read() + "\n" + "\n".join(l for l in lspci.splitlines() if "VGA" in l or "3D" in l))
 
 
+def _nvidia_driver():
+    """The loaded NVIDIA driver's version, e.g. '580.178.04' ('' if none)."""
+    try:
+        with open("/sys/module/nvidia/version") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def check_graphics_engine():
+    """Stoa's newer graphics engine: explain when it was switched off after a problem; suggest it on NVIDIA."""
+    import sessionenv
+    if not sessionenv.engine_installed():
+        return None
+    why = sessionenv.engine_failure()
+    if sessionenv.engine_wanted() and why:
+        log = ""
+        try:
+            with open(sessionenv.ENGINE_LOG) as f:
+                log = "".join(f.readlines()[-25:])
+        except OSError:
+            pass
+        return Issue("engine", "Back on the standard graphics engine",
+                     f"Stoa switched off its new graphics engine because {why}, and went back to the standard one, "
+                     "which works as before. You can try the new engine again.", "warning", "Try it again",
+                     f"Engine state: {sessionenv.engine_state()}\nLog of that session:\n{log}"[-1500:])
+    ver = _nvidia_driver()
+    if not sessionenv.engine_wanted() and ver.split(".")[0].isdigit() and int(ver.split(".")[0]) >= 555:
+        return Issue("engine-tip", "Smoother graphics for your NVIDIA card",
+                     "Stoa's new graphics engine (preview) keeps every frame in step with NVIDIA's driver, which "
+                     "fixes stutter and flicker in games and menus. If it doesn't work on this PC, Stoa switches "
+                     "back by itself.", "tip", "Turn it on")
+    return None
+
+
 def check_flatpak_gl():
     """NVIDIA driver loaded but Flatpak apps lack its matching add-on: Steam crashes or can't use the card."""
     ver = ""
@@ -255,9 +292,9 @@ def check_shell_crashes():
                  last.strip()[-900:])
 
 
-CHECKS = [check_flatpak_gl, check_shell_crashes, check_graphics, check_restart, check_disk, check_packages, check_services, check_internet, check_audio, check_memory,
+CHECKS = [check_flatpak_gl, check_shell_crashes, check_graphics, check_graphics_engine, check_restart, check_disk, check_packages, check_services, check_internet, check_audio, check_memory,
           check_temperature, check_virus_signatures, check_crashes]
-NAMES = {"check_flatpak_gl": "Graphics for apps", "check_graphics": "Graphics", "check_restart": "Security updates", "check_disk": "Storage space", "check_packages": "Software updates", "check_services": "System services",
+NAMES = {"check_flatpak_gl": "Graphics for apps", "check_graphics": "Graphics", "check_graphics_engine": "Graphics engine", "check_restart": "Security updates", "check_disk": "Storage space", "check_packages": "Software updates", "check_services": "System services",
          "check_internet": "Internet", "check_audio": "Sound", "check_memory": "Memory",
          "check_temperature": "Temperature", "check_virus_signatures": "Virus protection",
          "check_crashes": "App crashes", "check_shell_crashes": "Desktop"}
@@ -347,6 +384,10 @@ def fix(issue_id):
         if ok:
             return True, "Graphics driver installed. Restart the PC to use it."
         return False, f"That didn't work: {msg}"
+    if issue_id in ("engine", "engine-tip"):
+        import sessionenv
+        sessionenv.set_engine(True)
+        return True, "Done. Sign out and back in to start using the new graphics engine."
     if issue_id == "restart":
         subprocess.Popen(["systemctl", "reboot"], start_new_session=True)
         return True, "Restarting..."
@@ -379,7 +420,7 @@ def watch(interval=600):
         if not quiet:
             state = _load_state()
             for _name, issue in run_checks():
-                if not issue or time.time() - state.get(issue["id"], 0) < 86400:
+                if not issue or issue["severity"] == "tip" or time.time() - state.get(issue["id"], 0) < 86400:
                     continue
                 state[issue["id"]] = time.time()
                 if shutil.which("notify-send"):

@@ -3,6 +3,12 @@
   <core>
     <decoration>server</decoration>
     <gap>6</gap>
+    <!-- Games in full screen: variable refresh rate (FreeSync / G-Sync screens), and tearing when the game
+         asks for it (vsync off) for the lowest input lag, as on Windows. labwc 0.7 ignores the tearing value. -->
+    <adaptiveSync>fullscreen</adaptiveSync>
+    <allowTearing>fullscreen</allowTearing>
+    <!-- Keep the X11 helper running so Steam and older apps open without waiting for it (labwc 0.8+). -->
+    <xwaylandPersistence>yes</xwaylandPersistence>
   </core>
   <theme>
     <name>Stoa</name>

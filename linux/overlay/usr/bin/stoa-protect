@@ -95,7 +95,10 @@ def scan(paths, quiet=False):
            "--exclude-dir=" + re.escape(QUAR), "--max-filesize=500M", "--max-scansize=1000M", *paths]
     if not quiet:
         print("Scanning " + ", ".join(paths) + " ...", flush=True)
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    # The scanner loads its whole signature database each time (seconds of work): in the background, only
+    # use the processor and disk when nothing else needs them, so a download never makes the desktop stutter.
+    prio = ["nice", "-n", "19", "ionice", "-c", "3"] if quiet else ["nice", "-n", "5"]
+    r = subprocess.run(prio + cmd, capture_output=True, text=True)
     if r.returncode == 2 and "FOUND" not in r.stdout:
         return [], (r.stderr.strip().splitlines() or ["scan failed"])[-1]
     found = []

@@ -20,7 +20,12 @@ export __GL_SHADER_DISK_CACHE=1 __GL_SHADER_DISK_CACHE_SIZE=10737418240 __GL_SHA
 export MESA_SHADER_CACHE_MAX_SIZE=10G
 
 LOG="${XDG_CACHE_HOME:-$HOME/.cache}/stoa-session.log"
-mkdir -p "$(dirname "$LOG")"
+STOA_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/stoa"
+ENGINE_STATE="$STOA_CACHE/engine"
+NEW_ENGINE=/usr/lib/stoa/compositor/bin/labwc
+mkdir -p "$(dirname "$LOG")" "$STOA_CACHE"
+# The new graphics engine's last trial was never confirmed: keep that session's log for Stoa Doctor and Stoa AI.
+[ "$(cat "$ENGINE_STATE" 2>/dev/null)" = trying ] && cp "$LOG" "$STOA_CACHE/engine-failed.log" 2>/dev/null
 : > "$LOG"
 log() { echo "[$(date '+%H:%M:%S')] $*" >> "$LOG"; }
 
@@ -36,13 +41,6 @@ elif ! ls /dev/dri/renderD* >/dev/null 2>&1; then
   export WLR_RENDERER=pixman
 fi
 
-# labwc 0.7 only reads menu.xml from its active config directory, so point it at
-# Stoa's system config unless the user has made their own.
-set -- labwc
-if [ ! -d "${XDG_CONFIG_HOME:-$HOME/.config}/labwc" ]; then
-  set -- labwc -C /etc/xdg/labwc
-fi
-
 # Compatibility session (started by LightDM inside Xorg when there is no kernel graphics device,
 # see stoa-select-session): run the desktop as a full-screen window on the X server.
 if [ "$1" = "--x11" ] || { [ -n "$DISPLAY" ] && [ -z "$WAYLAND_DISPLAY" ]; }; then
@@ -51,7 +49,6 @@ if [ "$1" = "--x11" ] || { [ -n "$DISPLAY" ] && [ -z "$WAYLAND_DISPLAY" ]; }; th
   export STOA_X_DISPLAY="$DISPLAY"
   export WLR_BACKENDS=x11 WLR_RENDERER=pixman WLR_X11_OUTPUTS=1 STOA_COMPAT=1
   unset WAYLAND_DISPLAY
-  [ "$1" = "--x11" ] && shift
   labwc_cmd="labwc"
   [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/labwc" ] || labwc_cmd="labwc -C /etc/xdg/labwc"
   $labwc_cmd >> "$LOG" 2>&1
@@ -70,10 +67,11 @@ fi
 #   WLR_DRM_NO_ATOMIC=1        older display mode - fixes stutter on some NVIDIA cards
 #   WLR_RENDERER=vulkan        draw with Vulkan instead of OpenGL
 #   WLR_NO_HARDWARE_CURSORS=1  software pointer, if the pointer is invisible or glitches
+#   STOA_ENGINE=new            Stoa's newer graphics engine (Settings > Display > Graphics engine)
 for f in /etc/stoa/session.env "${XDG_CONFIG_HOME:-$HOME/.config}/stoa/session.env"; do
   [ -f "$f" ] || continue
   while IFS='=' read -r k v; do
-    case "$k" in WLR_DRM_NO_ATOMIC|WLR_RENDERER|WLR_NO_HARDWARE_CURSORS|WLR_DRM_DEVICES|__GL_*|GBM_BACKEND)
+    case "$k" in WLR_DRM_NO_ATOMIC|WLR_RENDERER|WLR_NO_HARDWARE_CURSORS|WLR_DRM_DEVICES|__GL_*|GBM_BACKEND|STOA_ENGINE)
       export "$k=$v"; log "setting from $f: $k=$v" ;; esac
   done < "$f"
 done
@@ -91,20 +89,67 @@ if [ "$virt" = none ] && lspci -n 2>/dev/null | grep -qE ' 03[0-9a-f]{2}: 10de:'
   fi
 fi
 
-start=$(date +%s)
-log "starting: $* (WLR_RENDERER=${WLR_RENDERER:-auto})"
-"$@" >> "$LOG" 2>&1
-rc=$?
-log "labwc exited with code $rc after $(( $(date +%s) - start ))s"
+# Graphics engine: Ubuntu's labwc 0.7 (standard), or Stoa's newer one - labwc 0.9 with Xwayland 24.1, which keeps
+# frames in step with NVIDIA's driver (explicit sync) - when it's switched on in Settings > Display. Each new trial
+# has to be confirmed after signing in (stoa-engine-check asks). If it isn't, or the engine crashes, Stoa goes back
+# to the standard engine and Stoa Doctor explains why.
+engine=standard
+if [ "${STOA_ENGINE:-standard}" = new ]; then
+  state="$(cat "$ENGINE_STATE" 2>/dev/null)"
+  if [ ! -x "$NEW_ENGINE" ]; then
+    log "the new graphics engine is switched on but isn't installed: using the standard one"
+  else
+    case "$state" in
+      failed*) log "the new graphics engine was switched off after a problem ($state): using the standard one" ;;
+      trying) log "the new graphics engine wasn't confirmed last time: going back to the standard one"
+              echo "failed not-confirmed" > "$ENGINE_STATE" ;;
+      *) engine=new
+         [ "$state" = ok ] || echo trying > "$ENGINE_STATE" ;;
+    esac
+  fi
+fi
+
+# labwc 0.7 only reads menu.xml from its active config directory, so point it at
+# Stoa's system config unless the user has made their own.
+use_engine() {
+  bin=labwc
+  [ "$1" = new ] && bin="$NEW_ENGINE"
+  if [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/labwc" ]; then
+    set -- "$bin"
+  else
+    set -- "$bin" -C /etc/xdg/labwc
+  fi
+  echo "$@"
+}
+run_engine() {
+  start=$(date +%s)
+  log "starting: $(use_engine "$engine") (engine=$engine, WLR_RENDERER=${WLR_RENDERER:-auto})"
+  # shellcheck disable=SC2046 # the command is a path and options without spaces
+  $(use_engine "$engine") >> "$LOG" 2>&1
+  rc=$?
+  ran=$(( $(date +%s) - start ))
+  log "labwc exited with code $rc after ${ran}s"
+}
+run_engine
+
+# The new engine crashed or couldn't start: switch back to the standard engine (straight away, if it never got going).
+if [ "$engine" = new ] && [ "$rc" -ne 0 ]; then
+  if [ "$ran" -lt 15 ]; then reason=start; else reason=crashed; fi
+  echo "failed $reason (exit code $rc)" > "$ENGINE_STATE"
+  cp "$LOG" "$STOA_CACHE/engine-failed.log" 2>/dev/null
+  if [ "$reason" = start ]; then
+    log "the new graphics engine couldn't start: starting the standard one"
+    engine=standard
+    run_engine
+  fi
+fi
 
 # Crashed straight away? Retry once with software rendering and no hardware cursor.
-if [ "$rc" -ne 0 ] && [ $(( $(date +%s) - start )) -lt 15 ] && [ "${WLR_RENDERER:-}" != "pixman" ]; then
+if [ "$rc" -ne 0 ] && [ "$ran" -lt 15 ] && [ "${WLR_RENDERER:-}" != "pixman" ]; then
   export WLR_RENDERER=pixman
   export WLR_NO_HARDWARE_CURSORS=1
   log "retrying with software rendering"
   [ "$virt" = none ] && echo "gpu-renderer-failed" > "$SLOW"
-  "$@" >> "$LOG" 2>&1
-  rc=$?
-  log "labwc exited with code $rc"
+  run_engine
 fi
 exit $rc

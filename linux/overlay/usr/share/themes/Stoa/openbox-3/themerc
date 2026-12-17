@@ -1,6 +1,10 @@
 # Stoa window theme for labwc
 border.width: 1
 padding.height: 7
+# labwc 0.8 and later (Stoa's new graphics engine) size the title bar from the buttons instead:
+# 27 + 2 x 2 gives the same 31-pixel title bar that padding.height gives labwc 0.7.
+window.button.height: 27
+window.titlebar.padding.height: 2
 window.active.border.color: #2f3c5c
 window.inactive.border.color: #2a3142
 window.active.title.bg.color: #1a2238

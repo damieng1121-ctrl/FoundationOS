@@ -117,6 +117,7 @@ stage_customize() {
   find "$ROOT/usr/lib/stoa" -name "__pycache__" -prune -exec rm -rf {} +
   build_shell_helper
   "$HERE/build-llama.sh" "$ROOT/usr/lib/stoa/llama"   # Stoa AI Local engine
+  "$HERE/build-compositor.sh" "$ROOT/usr/lib/stoa/compositor"   # the new graphics engine (Settings > Display)
   vendor_python
   stage_kernel
   cp "$HERE/VERSION" "$ROOT/usr/share/stoa/VERSION"

@@ -949,6 +949,11 @@ class Agent:
              sh("grep -c \"^$(date +%F)\" ~/.cache/stoa/shell-crashes.log 2>/dev/null; "
                 "tail -25 ~/.cache/stoa/shell-crash-last.log ~/.cache/stoa/shell.log.1 2>/dev/null | cut -c1-220") or "none"),
             ("Session / graphics log", sh("tail -15 ~/.cache/stoa-session.log 2>/dev/null | cut -c1-200") or "none"),
+            ("Graphics engine (standard = labwc 0.7; new = labwc 0.9 + Xwayland 24.1, Settings > Display)",
+             sh("echo \"running: $(readlink /proc/${LABWC_PID:-0}/exe 2>/dev/null || echo unknown)\"; "
+                "grep -h '^STOA_ENGINE=' /etc/stoa/session.env ~/.config/stoa/session.env 2>/dev/null; "
+                "echo \"trial: $(cat ~/.cache/stoa/engine 2>/dev/null || echo none)\"; "
+                "tail -12 ~/.cache/stoa/engine-failed.log 2>/dev/null | cut -c1-200") or "none"),
             ("Temperatures", sh("cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | head -4 "
                                 "| awk '{printf \"%.0f°C \", $1/1000}'") or "not reported"),
         ]

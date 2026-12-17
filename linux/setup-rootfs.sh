@@ -157,6 +157,9 @@ update-initramfs -u -k all
 systemctl enable systemd-resolved.service
 ln -sf ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 
+# --- Precompile Stoa's Python: people can't write to /usr/lib/stoa, so apps would recompile on every start
+python3 -m compileall -q -j0 /usr/lib/stoa >/dev/null 2>&1 || true
+
 # --- Clean up
 apt-get clean
 rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*

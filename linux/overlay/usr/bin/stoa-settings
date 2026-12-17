@@ -12,6 +12,7 @@ import gi  # noqa: E402
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk  # noqa: E402
 
+import sessionenv  # noqa: E402
 import stoa_ui as ui  # noqa: E402
 
 
@@ -179,7 +180,7 @@ def outputs():
     return res
 
 
-SESSION_ENV = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "stoa", "session.env")
+GFX_KEYS = ("WLR_DRM_NO_ATOMIC", "WLR_RENDERER", "WLR_NO_HARDWARE_CURSORS")
 GFX_MODES = [("auto", "Automatic (recommended)"),
              ("noatomic", "Smoother on some NVIDIA cards (older display mode)"),
              ("vulkan", "Draw with Vulkan"),
@@ -191,22 +192,22 @@ GFX_ENV = {"noatomic": {"WLR_DRM_NO_ATOMIC": "1"}, "vulkan": {"WLR_RENDERER": "v
 
 
 def current_gfx_mode():
-    try:
-        env = dict(l.strip().split("=", 1) for l in open(SESSION_ENV) if "=" in l and not l.startswith("#"))
-    except OSError:
-        env = {}
+    env = {k: v for k, v in sessionenv.read().items() if k in GFX_KEYS}
     for key, want in GFX_ENV.items():
-        if want and all(env.get(k) == v for k, v in want.items()) and len(env) == len(want):
+        if want and env == want:
             return key
     return "auto"
 
 
 def set_gfx_mode(key):
-    os.makedirs(os.path.dirname(SESSION_ENV), exist_ok=True)
-    with open(SESSION_ENV, "w") as f:
-        f.write("# Graphics compatibility (Settings > Display). Read when you sign in.\n")
-        for k, v in GFX_ENV.get(key, {}).items():
-            f.write(f"{k}={v}\n")
+    """Change only the graphics compatibility keys (the graphics engine and hand-made settings stay)."""
+    changes = dict.fromkeys(GFX_KEYS)
+    changes.update(GFX_ENV.get(key, {}))
+    sessionenv.update(**changes)
+
+
+def engine_on():
+    return sessionenv.engine_wanted() and not sessionenv.engine_failure()
 
 
 def display_dialog(parent):
@@ -243,10 +244,32 @@ def display_dialog(parent):
     test = ui.css(Gtk.Button(label="Test the pointer…", halign=Gtk.Align.START), "f-ghost")
     test.connect("clicked", lambda *_: ui.spawn("stoa-pointer-test"))
     box.add(test)
+    # Graphics engine: Stoa's newer one (labwc 0.9 with Xwayland 24.1), on trial until confirmed after signing in.
+    engine = None
+    if sessionenv.engine_installed():
+        box.add(ui.css(Gtk.Label(label="Graphics engine", xalign=0), "f-h2"))
+        engine = Gtk.CheckButton(label="Use the new graphics engine (preview)")
+        engine.set_active(engine_on())
+        box.add(engine)
+        note = ("Smoother games and animations, especially on NVIDIA cards. After you sign back in, Stoa asks "
+                "whether everything looks right, and goes back to the standard engine by itself if it doesn't.")
+        why = sessionenv.engine_failure()
+        if sessionenv.engine_wanted() and why:
+            note = f"Switched off because {why}. Tick it to try again. " + note
+        running = sessionenv.engine_running()
+        if running:
+            note += f" Running now: the {running} engine."
+        box.add(ui.css(Gtk.Label(label=note, xalign=0, wrap=True, max_width_chars=50), "f-muted"))
     dlg.show_all()
     if dlg.run() == Gtk.ResponseType.OK:
+        changed = False
         if gfx.get_active_id() != current_gfx_mode():
             set_gfx_mode(gfx.get_active_id())
+            changed = True
+        if engine is not None and engine.get_active() != engine_on():
+            sessionenv.set_engine(engine.get_active())
+            changed = True
+        if changed:
             note = Gtk.MessageDialog(transient_for=parent, modal=True, message_type=Gtk.MessageType.INFO,
                                      buttons=Gtk.ButtonsType.OK, text="Sign out and back in to use the new setting")
             note.run()
