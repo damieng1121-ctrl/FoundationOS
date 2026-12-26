@@ -4,8 +4,12 @@ Holds the graphics compatibility options (Settings > Display) and which graphics
 Ubuntu's labwc 0.7 (standard) or Stoa's newer one (labwc 0.9 with Xwayland 24.1, "new"). The new engine
 runs on trial until the person confirms it works (stoa-engine-check); its progress is kept in
 ~/.cache/stoa/engine: "trying", "ok" or "failed <reason>".
+
+Also the other half of stoa-session's record of whether the desktop works on this PC (~/.cache/stoa/sign-in):
+if it isn't known to have worked, the next sign-in uses safe graphics.
 """
 import os
+import time
 
 CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 CACHE = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
@@ -13,6 +17,9 @@ PATH = os.path.join(CONFIG, "stoa", "session.env")
 ENGINE_STATE = os.path.join(CACHE, "stoa", "engine")
 ENGINE_LOG = os.path.join(CACHE, "stoa", "engine-failed.log")
 NEW_ENGINE = "/usr/lib/stoa/compositor/bin/labwc"
+SIGN_IN = os.path.join(CACHE, "stoa", "sign-in")
+SIGN_IN_PROBLEMS = os.path.join(CACHE, "stoa", "sign-in-problems.log")
+SESSION_LOG = os.path.join(CACHE, "stoa-session.log")
 
 
 def read(path=PATH):
@@ -103,3 +110,67 @@ def engine_failure():
             "start": "it couldn't start on this PC",
             "not-confirmed": "nobody confirmed it was working after signing in",
             }.get(reason, "it had a problem")
+
+
+# ------------------------------------------------------------------ does the desktop work on this PC?
+
+def sign_in_state():
+    """(state, what it was tried with): state is 'starting', 'ok', 'retry', 'safe:<reason>' or ''."""
+    try:
+        with open(SIGN_IN) as f:
+            state, _, setup = f.read().strip().partition(" ")
+            return state, setup
+    except OSError:
+        return "", ""
+
+
+def desktop_works():
+    """The person is using the desktop, so it can be seen: don't treat this sign-in as a failed one, however short."""
+    state, setup = sign_in_state()
+    if state == "starting":
+        try:
+            with open(SIGN_IN, "w") as f:
+                f.write(f"ok {setup}\n")
+        except OSError:
+            pass
+
+
+def safe_graphics():
+    """Why this account signs in with safe graphics, in plain words ('' if it doesn't)."""
+    state, _setup = sign_in_state()
+    if not state.startswith("safe:"):
+        return ""
+    return {"gpu-renderer-failed": "the desktop stopped twice in a row while signing in",
+            "not-confirmed": "the PC was switched off soon after signing in, which usually means the screen "
+                             "stayed black or froze",
+            }.get(state[5:], "the desktop had a problem while signing in")
+
+
+def use_normal_graphics():
+    """Try this PC's graphics card again from the next sign-in."""
+    for path in (SIGN_IN, os.path.join(CACHE, "stoa", "software-rendering")):
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def sign_in_problems(days=1):
+    """The times the desktop didn't start, or stopped, in the last few days."""
+    since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - days * 86400))
+    try:
+        with open(SIGN_IN_PROBLEMS, errors="replace") as f:
+            return [line.strip() for line in f if line[:4].isdigit() and line[:19] >= since]
+    except OSError:
+        return []
+
+
+def session_logs(lines=25):
+    """The ends of the last few sign-ins' logs, newest first, without the routine warnings."""
+    out = []
+    for name in (SESSION_LOG, SESSION_LOG + ".1", SESSION_LOG + ".2"):
+        try:
+            with open(name, errors="replace") as f:
+                kept = [line for line in f if "Warning" not in line]
+        except OSError:
+            continue
+        out.append(f"== {os.path.basename(name)} ==\n" + "".join(kept[-lines:]))
+    return "\n".join(out)

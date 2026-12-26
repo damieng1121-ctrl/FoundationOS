@@ -61,7 +61,8 @@ def fit_size(width, height, margin=60):
         disp = Gdk.Display.get_default()
         mon = disp.get_primary_monitor() or disp.get_monitor(0)
         geo = mon.get_workarea()
-        return max(320, min(width, geo.width - margin)), max(240, min(height, geo.height - margin))
+        # The height also leaves room for the taskbar and the title bar, which GTK knows nothing about.
+        return max(320, min(width, geo.width - margin)), max(240, min(height, geo.height - margin - 52))
     except Exception:  # noqa: BLE001
         return width, height
 

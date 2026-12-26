@@ -171,24 +171,105 @@ def check_virus_signatures():
     return None
 
 
-def check_graphics():
-    flag = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "stoa", "software-rendering")
-    if not os.path.exists(flag):
-        return None
+def _graphics_cards():
     _rc, lspci, _ = _run("lspci")
-    nvidia = "NVIDIA" in lspci
-    detail = ("The desktop is drawing in software instead of on the graphics card, so the pointer, taskbar and "
-              "menus feel slow. ")
-    reason = open(flag).read().strip()
-    if reason == "nvidia-no-driver":
-        detail += "This PC's NVIDIA graphics card has no driver yet. Install it, then restart."
-    elif reason == "nvidia-modeset-off":
-        detail += "The NVIDIA driver is installed but isn't set up to drive the display. Stoa can fix that; restart after."
-    else:
-        detail += ("This PC has an NVIDIA card: installing its driver (and restarting) usually fixes it." if nvidia else
-                   "Installing the recommended graphics driver and restarting usually fixes it.")
-    return Issue("graphics", "Graphics are running in slow mode", detail, "problem", "Install graphics driver",
-                 open(flag).read() + "\n" + "\n".join(l for l in lspci.splitlines() if "VGA" in l or "3D" in l))
+    return "\n".join(line for line in lspci.splitlines() if "VGA" in line or "3D controller" in line)
+
+
+def _session_context(cards):
+    """What Stoa AI needs to work out why the desktop stopped: the graphics card, when, and the end of the logs."""
+    import sessionenv
+    return "\n".join([cards, *sessionenv.sign_in_problems(7)[-4:], sessionenv.session_logs(12)])[:1450]
+
+
+def check_graphics():
+    """The desktop is drawing without the graphics card (stoa-session leaves the reason), or on a basic driver."""
+    import sessionenv
+    flag = os.path.join(sessionenv.CACHE, "stoa", "software-rendering")
+    try:
+        with open(flag) as f:
+            reason = f.read().strip()
+    except OSError:
+        reason = ""
+    menu = "sign out and choose Stoa in the login screen's session menu (the lines at the top right)."
+    if os.environ.get("STOA_COMPAT"):
+        if not glob.glob("/dev/dri/renderD*"):
+            return None  # nothing better works on this PC
+        # The login screen remembers the last choice, so people who tried it once would stay on it.
+        return Issue("compat-graphics", "You're signed in with compatibility graphics",
+                     "That's for PCs whose graphics card has no driver: it feels slower, and games may not start. For "
+                     f"normal graphics, {menu}", "tip", None, _graphics_cards())
+    if reason in ("gpu-renderer-failed", "not-confirmed", "asked"):
+        cards = _graphics_cards()
+        why = sessionenv.safe_graphics()
+        if why:
+            return Issue("safe-graphics", "Stoa is using safe graphics",
+                         f"Last time, {why}. So Stoa now draws the desktop without the graphics card, which always "
+                         "works but feels slower. You can try the graphics card again: if the same thing happens, Stoa "
+                         "goes back to safe graphics by itself.", "warning", "Use the graphics card again",
+                         _session_context(cards))
+        if reason == "asked":
+            return Issue("safe-graphics-asked", "You're signed in with safe graphics",
+                         "The desktop is drawn without the graphics card, so it feels slower. For normal graphics, "
+                         f"{menu}", "tip", None, cards)
+        return Issue("safe-graphics-once", "The desktop had to start again while you signed in",
+                     "It stopped when it used this PC's graphics card, so Stoa started it again without it, which feels "
+                     "slower. The next time you sign in, Stoa tries the graphics card again. If this keeps happening, "
+                     "Stoa AI can read the log and look into why.", "warning", None, _session_context(cards))
+    cards = _graphics_cards()
+    nvidia = "NVIDIA" in cards
+    if reason:
+        detail = ("The desktop is drawing in software instead of on the graphics card, so the pointer, taskbar and "
+                  "menus feel slow. ")
+        if reason == "nvidia-no-driver":
+            detail += "This PC's NVIDIA graphics card has no driver yet. Install it, then restart."
+        elif reason == "nvidia-modeset-off":
+            detail += ("The NVIDIA driver is installed but isn't set up to drive the display. Stoa can fix that; "
+                       "restart after.")
+        else:
+            detail += ("This PC has an NVIDIA card: installing its driver (and restarting) usually fixes it." if nvidia
+                       else "Installing the recommended graphics driver and restarting usually fixes it.")
+        return Issue("graphics", "Graphics are running in slow mode", detail, "problem", "Install graphics driver",
+                     reason + "\n" + cards)
+    if nvidia and not _nvidia_driver() and nvidia_driver_available():
+        return Issue("graphics", "Your NVIDIA card needs its driver",
+                     "It's running on a basic one: enough for the desktop, but games and 3D apps will be slow or won't "
+                     "start. Stoa can install NVIDIA's own driver. It takes about 10 minutes, then a restart.",
+                     "problem", "Install graphics driver", "No NVIDIA driver is loaded.\n" + cards)
+    return None
+
+
+def nvidia_without_driver():
+    """This PC has an NVIDIA card and isn't using NVIDIA's own driver."""
+    return "NVIDIA" in _graphics_cards() and not _nvidia_driver()
+
+
+def nvidia_driver_available():
+    """Ubuntu has a driver for this PC's NVIDIA card (very old cards have none). Slow, so remembered for a while."""
+    if not shutil.which("ubuntu-drivers"):
+        return False
+    now = time.time()
+    if now - _drivers["at"] > 3600:
+        _drivers["found"] = "nvidia-driver" in _run("ubuntu-drivers", "list", timeout=60)[1]
+        _drivers["at"] = now
+    return _drivers["found"]
+
+
+_drivers = {"at": 0, "found": False}
+
+
+def check_sign_in():
+    """The whole desktop stopped (with every open window), rather than just the taskbar."""
+    import sessionenv
+    problems = sessionenv.sign_in_problems()
+    if not problems or sessionenv.sign_in_state()[0].startswith(("safe:", "retry")):
+        return None  # none, or check_graphics explains it
+    n = len(problems)
+    return Issue("sign-in", "The desktop stopped unexpectedly",
+                 f"It happened {n} time{'s' if n != 1 else ''} in the last day. If it keeps happening, Stoa AI can read "
+                 "the log and look into why. If the screen looks wrong or stays black after signing in, choose Stoa "
+                 "(safe graphics) in the login screen's session menu.", "warning", None,
+                 _session_context(_graphics_cards()))
 
 
 def _nvidia_driver():
@@ -292,12 +373,13 @@ def check_shell_crashes():
                  last.strip()[-900:])
 
 
-CHECKS = [check_flatpak_gl, check_shell_crashes, check_graphics, check_graphics_engine, check_restart, check_disk, check_packages, check_services, check_internet, check_audio, check_memory,
+CHECKS = [check_flatpak_gl, check_shell_crashes, check_sign_in, check_graphics, check_graphics_engine, check_restart, check_disk, check_packages, check_services, check_internet, check_audio, check_memory,
           check_temperature, check_virus_signatures, check_crashes]
 NAMES = {"check_flatpak_gl": "Graphics for apps", "check_graphics": "Graphics", "check_graphics_engine": "Graphics engine", "check_restart": "Security updates", "check_disk": "Storage space", "check_packages": "Software updates", "check_services": "System services",
          "check_internet": "Internet", "check_audio": "Sound", "check_memory": "Memory",
          "check_temperature": "Temperature", "check_virus_signatures": "Virus protection",
-         "check_crashes": "App crashes", "check_shell_crashes": "Desktop"}
+         "check_crashes": "App crashes", "check_shell_crashes": "Desktop",
+         "check_sign_in": "Signing in"}
 
 
 def run_checks():
@@ -334,6 +416,8 @@ def _root(*args):
 
 def fix(issue_id):
     """-> (ok, message)"""
+    import sessionenv
+    sessionenv.desktop_works()  # someone read this and clicked it, so the screen isn't black
     if issue_id == "disk":
         before = shutil.disk_usage(HOME).free
         for p in (os.path.join(HOME, ".local/share/Trash/files"), os.path.join(HOME, ".local/share/Trash/info"),
@@ -384,8 +468,10 @@ def fix(issue_id):
         if ok:
             return True, "Graphics driver installed. Restart the PC to use it."
         return False, f"That didn't work: {msg}"
+    if issue_id == "safe-graphics":
+        sessionenv.use_normal_graphics()
+        return True, "Done. Sign out and back in to use the graphics card. If it doesn't work, Stoa goes back by itself."
     if issue_id in ("engine", "engine-tip"):
-        import sessionenv
         sessionenv.set_engine(True)
         return True, "Done. Sign out and back in to start using the new graphics engine."
     if issue_id == "restart":
@@ -414,6 +500,12 @@ def _load_state():
 
 def watch(interval=600):
     """Check every 10 minutes; tell the person once a day about each new problem (not during Game Mode)."""
+    try:
+        with open("/proc/cmdline") as f:
+            if "boot=casper" in f.read():
+                return  # trying Stoa from a USB stick: its "drive" is memory, and there's nothing to look after yet
+    except OSError:
+        pass
     time.sleep(120)
     while True:
         quiet = os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "stoa-gamemode"))
