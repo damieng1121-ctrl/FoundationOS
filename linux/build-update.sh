@@ -154,6 +154,19 @@ if [ ! -e /var/lib/stoa/security-defaults ]; then
   systemctl enable --now clamav-freshclam.service >/dev/null 2>&1 || true
   mkdir -p /var/lib/stoa && touch /var/lib/stoa/security-defaults
 fi
+# Installers before 0.2.0+73 left /, /etc, /usr and Stoa's own files belonging to user number 1001: the PC's second
+# account could change them, and systemd won't set up /tmp, /run and /var below folders a person owns. Put that right,
+# once. (/usr/local is where people put their own things.)
+if [ ! -e /var/lib/stoa/owners-fixed ]; then
+  [ "$(stat -c %u /)" != 1001 ] || chown root / || true
+  [ "$(stat -c %g /)" != 1001 ] || chgrp root / || true
+  find /etc /usr -xdev -path /usr/local -prune -o -uid 1001 -exec chown -h root {} + 2>/dev/null || true
+  find /etc /usr -xdev -path /usr/local -prune -o -gid 1001 -exec chgrp -h root {} + 2>/dev/null || true
+  if [ -d /etc/polkit-1/rules.d ] && getent group polkitd >/dev/null; then  # as Ubuntu sets it up
+    chown root:polkitd /etc/polkit-1/rules.d && chmod 0750 /etc/polkit-1/rules.d || true
+  fi
+  mkdir -p /var/lib/stoa && touch /var/lib/stoa/owners-fixed
+fi
 glib-compile-schemas /usr/share/glib-2.0/schemas 2>/dev/null || true
 # Memory setting (/usr/lib/tmpfiles.d/stoa-memory.conf): apply now, no restart needed.
 systemd-tmpfiles --create stoa-memory.conf >/dev/null 2>&1 || true

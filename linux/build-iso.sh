@@ -113,7 +113,9 @@ stage_kernel() {
 
 stage_customize() {
   log "Applying Stoa overlay"
-  cp -a "$HERE/overlay/." "$ROOT/"
+  # Everything belongs to root, whoever checked out the source: "cp -a" would hand /, /etc and /usr to that person's
+  # user number. Folders Ubuntu already made keep their own owner and permissions.
+  tar -C "$HERE/overlay" --owner=root:0 --group=root:0 -cf - . | tar -C "$ROOT" --no-overwrite-dir -xpf -
   find "$ROOT/usr/lib/stoa" -name "__pycache__" -prune -exec rm -rf {} +
   build_shell_helper
   "$HERE/build-llama.sh" "$ROOT/usr/lib/stoa/llama"   # Stoa AI Local engine
@@ -133,6 +135,15 @@ stage_customize() {
   log "Edition: $EDITION"
   chroot "$ROOT" env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 /usr/lib/stoa/fpkg-helper edition "$EDITION" --chroot
   umount_chroot
+  # No person's account may own system files (the first ones made on a PC get numbers 1000 and up). The graphics engine
+  # does, for one, when the online build takes it from its cache: that belongs to the user the build runs as.
+  local stray
+  stray="$(find "$ROOT" -xdev \( -uid +999 ! -uid +59999 -o -gid +999 ! -gid +59999 \) -print | wc -l)"
+  if [[ "$stray" != 0 ]]; then
+    log "Giving $stray files that belong to the build's own user to the system"
+    find "$ROOT" -xdev -uid +999 ! -uid +59999 -exec chown -h root {} +
+    find "$ROOT" -xdev -gid +999 ! -gid +59999 -exec chgrp -h root {} +
+  fi
 }
 
 stage_iso() {
