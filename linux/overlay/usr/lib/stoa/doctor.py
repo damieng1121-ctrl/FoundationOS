@@ -261,7 +261,8 @@ _drivers = {"at": 0, "found": False}
 def check_sign_in():
     """The whole desktop stopped (with every open window), rather than just the taskbar."""
     import sessionenv
-    problems = sessionenv.sign_in_problems()
+    # (Having to wait for the login screen to let go of the display isn't a problem once it did.)
+    problems = [p for p in sessionenv.sign_in_problems() if "still in use" not in p]
     if not problems or sessionenv.sign_in_state()[0].startswith(("safe:", "retry")):
         return None  # none, or check_graphics explains it
     n = len(problems)

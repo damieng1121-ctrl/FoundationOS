@@ -220,15 +220,29 @@ run_desktop() {
 # Later than the first minute the screen may have been locked, so then it's back to the login screen after all.
 stopped() { { [ "$rc" -ne 0 ] && [ "$ran" -lt 60 ]; } || [ "$ran" -lt 3 ] || [ -e "$NO_PICTURE" ]; }
 
+# Another program still has the screen: usually the login screen, or the graphics driver being slow to take it back.
+busy() {
+  [ "$rc" -ne 0 ] && [ "$ran" -lt 10 ] && awk '
+    /\] starting: / { taken = none = 0 }
+    /Could not take device/ { taken = 1 }
+    /Found 0 GPUs/ { none = 1 }
+    END { exit !(taken && none) }' "$LOG" 2>/dev/null
+}
+
 # The login screen's X server is still closing at this point. Let it finish: only one program at a time can drive the
-# screen, and NVIDIA's driver doesn't always hand it over cleanly.
-for _ in $(seq 1 25); do
-  pgrep -x Xorg >/dev/null 2>&1 || break
+# screen, and NVIDIA's driver doesn't always hand it over cleanly. A fast PC gets here well before it has gone; LightDM
+# gives it 5 seconds. (Started from a text console there may be one that stays, so don't wait for that.)
+waited=0  # fifths of a second
+while pgrep -x Xorg >/dev/null 2>&1; do
+  [ "$waited" -lt "$([ -n "$XDG_SEAT_PATH" ] && echo 40 || echo 5)" ] || { log "the login screen is still open"; break; }
   sleep 0.2
+  waited=$((waited + 1))
 done
+log "waited $((waited / 5)).$((waited % 5 * 2))s for the login screen to close"
 
 tidy_up
-again=''
+again='' timer='' was_busy=''
+began=$(seconds)
 while [ -n "$step" ]; do
   if [ "$step" = new ] && [ "$(cat "$ENGINE_STATE" 2>/dev/null)" != ok ]; then
     save "$ENGINE_STATE" trying
@@ -237,12 +251,24 @@ while [ -n "$step" ]; do
     save "$SIGN_IN" "starting $setup"
     sync "$SIGN_IN" 2>/dev/null &  # onto the drive now: with a black screen, people soon switch the PC off
     # Still running after this long: it works.
-    ( sleep 240
+    [ -n "$timer" ] || ( sleep 240
       kill -0 $$ && [ "$(cat "$SIGN_IN")" = "starting $setup" ] && save "$SIGN_IN" "ok $setup" ) >/dev/null 2>&1 &
+    timer=on
   fi
   rm -f "$NO_PICTURE"
   run_desktop "$step"
   stopped || break
+  if busy && [ $(( $(seconds) - began )) -lt 30 ]; then
+    # That says nothing about these settings, so keep them, and keep trying.
+    if [ -z "$was_busy" ]; then
+      was_busy=yes
+      problem "$step: the screen was still in use by another program"
+      ps -eo pid,user:12,etimes,args 2>/dev/null | grep -E '[X]org|[p]lymouthd|[g]reeter|[l]abwc ' | cut -c1-120 >> "$LOG"
+    fi
+    log "the screen is still in use by another program: trying again"
+    sleep 1
+    continue
+  fi
   problem "$step: labwc exited with code $rc after ${ran}s$([ -e "$NO_PICTURE" ] && echo ' (no picture)')"
   next=''
   if rate_failed trying; then
@@ -258,7 +284,8 @@ while [ -n "$step" ]; do
       normal) next=safe
               slow gpu-renderer-failed
               # Once can be bad luck. Twice in a row: stay in safe mode until something changes.
-              if [ "$was" = retry ]; then save "$SIGN_IN" "safe:gpu-renderer-failed $setup"
+              if busy; then :
+              elif [ "$was" = retry ]; then save "$SIGN_IN" "safe:gpu-renderer-failed $setup"
               else save "$SIGN_IN" "retry $setup"; fi ;;
       safe) [ -x "$NEW_ENGINE" ] && next=other ;;
     esac
