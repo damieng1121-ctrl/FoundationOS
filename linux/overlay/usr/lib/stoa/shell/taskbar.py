@@ -134,7 +134,8 @@ class Taskbar(Gtk.Window):
 
     def _status(self):
         def read():
-            return system.network_icon(), system.volume_icon(), system.battery_icon(), system.network()
+            net = system.network()
+            return system.network_icon(net), system.volume_icon(), system.battery_icon(), net
 
         def show(r):
             net, vol, bat, (kind, name, _) = r

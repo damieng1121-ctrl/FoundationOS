@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import threading
 import time
+import traceback
 
 from gi.repository import Gio, GLib, Gtk
 
@@ -22,9 +23,13 @@ def icon(name, size=20):
 
 
 def bg(fn, done):
-    """Run fn() in a thread and call done(result) on the main loop."""
+    """Run fn() in a thread and call done(result) on the main loop (with None if fn() failed)."""
     def work():
-        r = fn()
+        try:
+            r = fn()
+        except Exception:  # done() must still run, or whatever waits for it waits for ever
+            traceback.print_exc()
+            r = None
         GLib.idle_add(lambda: (done(r), False)[1])
     threading.Thread(target=work, daemon=True).start()
 
@@ -224,18 +229,26 @@ class QuickSettings(Popup):
             return
         self.scanning = True
         if force and not self.wifi_list.get_children():
-            self.wifi_list.add(theme.css(Gtk.Label(label="Looking for networks…", xalign=0), "fs-muted"))
-            self.wifi_list.show_all()
+            self.wifi_status.set_text("Looking for networks…")
 
-        def work():
+        def look(rescan):
             has, on = system.has_wifi(), system.wifi_enabled()
-            nets = system.wifi_networks(rescan=True) if has and on else []
-            return has, on, nets
-        bg(work, self._scanned)
+            return has, on, system.wifi_networks(rescan=rescan) if has and on else []
 
-    def _scanned(self, res):
-        self.scanning = False
-        has, on, nets = res
+        def known(res):
+            # Show what the PC already knows about straight away, then look again: that takes several seconds.
+            self._show_networks(res, looking=True)
+            bg(lambda: look(True), done)
+
+        def done(res):
+            self.scanning = False
+            self._show_networks(res)
+        bg(lambda: look(False), known)
+
+    def _show_networks(self, res, looking=False):
+        if self.wifi_list.get_focus_child() and self.wifi_list.get_children():
+            return  # someone is typing a password: leave the list alone
+        has, on, nets = res or (True, True, [])
         with_block(self.wifi_switch, on, prop="active")
         self.wifi_switch.set_sensitive(has)
         if not has:
@@ -243,8 +256,12 @@ class QuickSettings(Popup):
                                       "Settings > Software & Updates, or ask Stoa AI.")
         elif not on:
             self.wifi_status.set_text("Wi-Fi is off. Turn it on with the switch above.")
+        elif nets:
+            self.wifi_status.set_text("Choose a network to connect.")
+        elif looking:
+            self.wifi_status.set_text("Looking for networks…")
         else:
-            self.wifi_status.set_text("Choose a network to connect." if nets else "Looking for networks…")
+            self.wifi_status.set_text("No networks found yet. Still looking…")
         self._fill_wifi(nets)
 
     def _wifi_switched(self, sw, _p):
@@ -276,8 +293,6 @@ class QuickSettings(Popup):
     def _fill_wifi(self, nets):
         for c in self.wifi_list.get_children():
             c.destroy()
-        if not nets:
-            self.wifi_list.add(theme.css(Gtk.Label(label="No networks found", xalign=0), "fs-muted"))
         for n in nets:
             row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
             b = theme.css(Gtk.Button(), "fs-row")
@@ -303,6 +318,7 @@ class QuickSettings(Popup):
                 if n["active"]:
                     return
                 if n["secure"] and not system.known_connection(n["ssid"]) and not pw.get_text():
+                    pw_box.set_no_show_all(False)  # show_all() does nothing while this is set
                     pw_box.show_all()
                     pw.grab_focus()
                     return
@@ -318,7 +334,7 @@ class QuickSettings(Popup):
         self.wifi_list.show_all()
 
     def _connected(self, res):
-        ok, msg = res
+        ok, msg = res or (False, "Connecting took too long. Move closer to the router, or check the password.")
         if ok:
             self.stack.set_visible_child_name("main")
             self.refresh()

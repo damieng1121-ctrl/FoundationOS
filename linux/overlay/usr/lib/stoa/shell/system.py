@@ -4,7 +4,6 @@ import os
 import re
 import shutil
 import subprocess
-import time
 
 
 def _run(*cmd, timeout=4):
@@ -14,27 +13,39 @@ def _run(*cmd, timeout=4):
         return ""
 
 
+def _fields(line):
+    """The columns of one line of `nmcli -t`: separated by ':', with ':' and '\\' inside a value written '\\:' and '\\\\'."""
+    out, cur, escaped = [], "", False
+    for ch in line:
+        if escaped:
+            cur, escaped = cur + ch, False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ":":
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return out + [cur]
+
+
 def network():
     """-> (kind, name, signal) kind in wifi|ethernet|none"""
     out = _run("nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "device")
     for line in out.splitlines():
-        parts = line.split(":")
+        parts = _fields(line)
         if len(parts) >= 3 and parts[1] == "connected":
             if parts[0] == "wifi":
                 # Show the network's own name (SSID), not the connection profile's ("Wi-Fi connection 1").
-                sig, ssid = 0, ""
-                for l in _run("nmcli", "-t", "-f", "ACTIVE,SIGNAL,SSID", "device", "wifi").splitlines():
-                    if l.startswith("yes:"):
-                        _a, s, name = l.split(":", 2)
-                        sig, ssid = int(s or 0), name.replace("\\:", ":")
-                return "wifi", ssid or parts[2], sig
+                now = next((n for n in wifi_networks() if n["active"]), None)
+                return "wifi", now["ssid"] if now else parts[2], now["signal"] if now else 0
             if parts[0] == "ethernet":
                 return "ethernet", parts[2], 100
     return "none", "", 0
 
 
-def network_icon():
-    kind, _, sig = network()
+def network_icon(net=None):
+    kind, _, sig = net or network()
     if kind == "ethernet":
         return "network-wired-symbolic"
     if kind == "wifi":
@@ -55,26 +66,21 @@ def set_wifi(on):
     _run("nmcli", "radio", "wifi", "on" if on else "off")
 
 
-def wifi_scan():
-    """Ask the Wi-Fi card to look for networks now (results arrive over the next few seconds)."""
-    _run("nmcli", "device", "wifi", "rescan", timeout=10)
-
-
 def wifi_networks(rescan=False):
-    if rescan:
-        wifi_scan()
-        time.sleep(3)
-    out = _run("nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", "no",
-               timeout=10)
+    """Networks in range: the one in use first, then the strongest. With rescan, look again and wait for the result."""
+    cmd = ("nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan")
+    out = _run(*cmd, "yes", timeout=20) if rescan else ""
+    out = out or _run(*cmd, "no", timeout=10)
     nets = {}
     for line in out.splitlines():
-        m = re.match(r"^(\*?):(.*):(\d+):(.*)$", line)
-        if not m or not m.group(2):
+        f = _fields(line)
+        if len(f) != 4 or not f[1].strip():  # no name: a hidden network
             continue
-        ssid = m.group(2).replace("\\:", ":")
-        sig = int(m.group(3))
-        if ssid not in nets or sig > nets[ssid]["signal"]:
-            nets[ssid] = {"ssid": ssid, "signal": sig, "secure": bool(m.group(4).strip()), "active": m.group(1) == "*"}
+        # The first column is "*" for the network in use and a space, not nothing, for every other one.
+        active, ssid, sig, secure = f[0].strip() == "*", f[1], int(f[2]) if f[2].isdigit() else 0, bool(f[3].strip())
+        seen = nets.get(ssid)  # one entry for a network with several access points
+        nets[ssid] = {"ssid": ssid, "signal": max(sig, seen["signal"]) if seen else sig, "secure": secure,
+                      "active": active or bool(seen and seen["active"])}
     return sorted(nets.values(), key=lambda n: (not n["active"], -n["signal"]))
 
 
@@ -89,7 +95,7 @@ def wifi_connect(ssid, password=None, hidden=False):
 
 
 def known_connection(ssid):
-    return ssid in _run("nmcli", "-t", "-f", "NAME", "connection").splitlines()
+    return ssid in [_fields(line)[0] for line in _run("nmcli", "-t", "-f", "NAME", "connection").splitlines()]
 
 
 def airplane():
