@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Stoa (safe graphics)
+Comment=Stoa desktop drawn without the graphics card, if the screen is black, flickers or has no pointer
+Exec=stoa-session --safe
+Type=Application
+DesktopNames=Stoa;wlroots

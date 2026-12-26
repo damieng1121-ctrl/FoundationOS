@@ -1,41 +1,89 @@
 #!/bin/sh
 # Keep the desktop sized to the screen: follows VM window resizes (VirtualBox/VMware/QEMU send a new
-# "preferred" resolution), monitor changes, and the real screen size in compatibility mode.
+# "preferred" resolution), monitor changes, and the real screen size in compatibility mode. On real PCs it also
+# picks the screen's fastest refresh rate (stoa-session sets STOA_FAST_REFRESH, except in safe mode).
 # Turned off while the user has picked a resolution in Settings (~/.config/stoa/display-manual).
 manual="${XDG_CONFIG_HOME:-$HOME/.config}/stoa/display-manual"
-while :; do
-  if [ ! -e "$manual" ]; then
-    if [ -n "$STOA_COMPAT" ] && [ -n "$STOA_X_DISPLAY" ]; then
-      dims=$(DISPLAY="$STOA_X_DISPLAY" xdpyinfo 2>/dev/null | awk '/dimensions:/{print $2; exit}')
-      cur=$(wlr-randr 2>/dev/null | awk '/\(current\)/{print $1; exit}')
-      if [ -n "$dims" ] && [ "$dims" != "$cur" ]; then
-        wlr-randr --output X11-1 --custom-mode "$dims" >/dev/null 2>&1
-      fi
-    else
-      # The monitor's own ("preferred") resolution, at the highest refresh rate it offers for it: many 120/144 Hz
-      # screens list 60 Hz as preferred, which feels far less smooth than they can be.
-      wlr-randr 2>/dev/null | awk '
-        function flush() {
-          if (name == "" || pref == "") return
-          target = pref "@" best[pref] "Hz"
-          if (cur != target) print name, target
-        }
-        /^[^ ]/ { flush(); name=$1; pref=""; cur=""; delete best }
-        / px, / {
-          res=$1; hz=$3
-          if (!(res in best) || hz + 0 > best[res] + 0) best[res]=hz
-          if ($0 ~ /preferred/) pref=res
-          if ($0 ~ /current/) cur=res "@" hz "Hz"
-        }
-        END { flush() }' |
-      while read -r out mode; do
-        # Try each fast mode once per session: if the screen or cable can't take it, stay on what works.
-        tried="${XDG_RUNTIME_DIR:-/tmp}/stoa-mode-tried-$out"
-        [ "$(cat "$tried" 2>/dev/null)" = "$mode" ] && continue
-        echo "$mode" > "$tried"
-        wlr-randr --output "$out" --mode "$mode" >/dev/null 2>&1 || wlr-randr --output "$out" --preferred >/dev/null 2>&1
-      done
+rates="${XDG_CACHE_HOME:-$HOME/.cache}/stoa/refresh"
+
+# "<screen> <mode to use> <size-ok|resize>" for each screen that isn't on its own ("preferred") resolution, or - with
+# fast=1 - on the highest refresh rate it offers for that: many 120/144 Hz screens list 60 Hz as preferred, which
+# feels far less smooth than they can be.
+wanted() {
+  wlr-randr 2>/dev/null | awk -v fast="$1" '
+    function flush() {
+      if (name == "" || pref == "") return
+      if (fast && cur != pref "@" best[pref]) print name, pref "@" best[pref], (curres == pref ? "size-ok" : "resize")
+      if (!fast && curres != pref) print name, pref, "resize"
+    }
+    /^[^ ]/ { flush(); name=$1; pref=""; cur=""; curres=""; delete best }
+    / px, / {
+      if (!($1 in best) || $3 + 0 > best[$1] + 0) best[$1]=$3
+      if ($0 ~ /preferred/) pref=$1
+      if ($0 ~ /current/) { curres=$1; cur=$1 "@" $3 }
+    }
+    END { flush() }'
+}
+
+# The desktop this belongs to has gone (labwc tells it its LABWC_PID): stop, don't follow the next one as well.
+stop_with_desktop() { [ -n "$LABWC_PID" ] && [ ! -d "/proc/$LABWC_PID" ] && exit 0; }
+
+# On a real PC with normal graphics: a screen is connected but this desktop can't use it (or doesn't answer at all), so
+# all there is to see is black. Stop it: stoa-session then starts it again with safe graphics.
+if [ -n "$STOA_FAST_REFRESH" ] && [ -n "$LABWC_PID" ]; then
+  for try in 1 2 3 4 5 6; do
+    timeout 3 wlr-randr 2>/dev/null | grep -q 'Enabled: yes' && break
+    grep -qs '^connected' /sys/class/drm/card*-*/status || break
+    stop_with_desktop
+    if [ "$try" = 6 ]; then
+      mkdir -p "${rates%/*}" 2>/dev/null
+      ( : > "${rates%/*}/no-picture" ) 2>/dev/null
+      kill "$LABWC_PID"
+      sleep 3
+      kill -9 "$LABWC_PID" 2>/dev/null
+      exit 0
     fi
+    sleep 2
+  done
+fi
+
+while :; do
+  stop_with_desktop
+  if [ -e "$manual" ]; then
+    :
+  elif [ -n "$STOA_COMPAT" ] && [ -n "$STOA_X_DISPLAY" ]; then
+    dims=$(DISPLAY="$STOA_X_DISPLAY" xdpyinfo 2>/dev/null | awk '/dimensions:/{print $2; exit}')
+    cur=$(wlr-randr 2>/dev/null | awk '/\(current\)/{print $1; exit}')
+    if [ -n "$dims" ] && [ "$dims" != "$cur" ]; then
+      wlr-randr --output X11-1 --custom-mode "$dims" >/dev/null 2>&1
+    fi
+  elif [ -n "$STOA_FAST_REFRESH" ]; then
+    mkdir -p "$rates" 2>/dev/null
+    wanted 1 | while read -r out mode size; do
+      # A rate that stopped the desktop, or that the screen or cable couldn't take, is never tried again. "trying" is
+      # on record first, so that stoa-session can tell if the desktop doesn't survive it.
+      rate="$rates/$out-$mode"
+      if [ "$(cat "$rate" 2>/dev/null)" = failed ] || ! echo trying > "$rate" 2>/dev/null; then
+        [ "$size" = resize ] && wlr-randr --output "$out" --preferred >/dev/null 2>&1
+        continue
+      fi
+      sync "$rate" 2>/dev/null  # onto the drive first, in case this freezes the PC
+      if wlr-randr --output "$out" --mode "${mode}Hz" >/dev/null 2>&1; then
+        sleep 8
+        stop_with_desktop
+        # Still wanted: the screen went back to another mode by itself.
+        if wanted 1 | grep -q "^$out $mode "; then echo failed > "$rate"; else echo ok > "$rate"; fi
+      else
+        sleep 1
+        stop_with_desktop
+        echo failed > "$rate"
+        wlr-randr --output "$out" --preferred >/dev/null 2>&1
+      fi
+    done
+  else
+    wanted '' | while read -r out _ _; do
+      wlr-randr --output "$out" --preferred >/dev/null 2>&1
+    done
   fi
   sleep 2
 done

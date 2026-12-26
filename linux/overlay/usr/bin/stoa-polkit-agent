@@ -9,6 +9,7 @@ while :; do
     # Another agent already registered (e.g. a second copy) or Wayland went away: back off, give up after a while.
     if [ $(( $(date +%s) - start )) -lt 5 ]; then fails=$((fails + 1)); else fails=0; fi
     [ -z "$WAYLAND_DISPLAY" ] && [ -z "$DISPLAY" ] && exit 0
+    [ -n "$LABWC_PID" ] && [ ! -d "/proc/$LABWC_PID" ] && exit 0
     [ "$fails" -ge 20 ] && exit 1
     sleep $(( fails < 5 ? 1 : 15 ))
 done

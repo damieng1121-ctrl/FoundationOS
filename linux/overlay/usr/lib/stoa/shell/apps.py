@@ -5,6 +5,8 @@ import subprocess
 
 from gi.repository import Gio, GLib
 
+import system
+
 CONFIG = os.path.join(GLib.get_user_config_dir(), "stoa")
 PINS_FILE = os.path.join(CONFIG, "pinned.json")
 DEFAULT_TASKBAR_PINS = ["thunar.desktop", "org.gnome.Epiphany.desktop", "google-chrome.desktop",
@@ -77,6 +79,7 @@ def is_pinned(kind, desktop_id):
 
 
 def launch(a):
+    system.desktop_works()
     try:
         a.launch([], None)
     except GLib.Error:

@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 
 
 def _run(*cmd, timeout=4):
@@ -195,7 +196,27 @@ def power(action):
         # Next start-up only: Windows, then back to Stoa as usual.
         "windows": ["pkexec", "/usr/lib/stoa/fpkg-helper", "reboot-windows"],
     }
+    desktop_works()
     subprocess.Popen(cmds[action], start_new_session=True)
+
+
+_seen_working = False
+
+
+def desktop_works():
+    """Someone found and clicked a button, so the screen isn't black: remember that for the next sign-in."""
+    global _seen_working
+    if _seen_working:
+        return
+    _seen_working = True
+    sys.path.insert(0, "/usr/lib/stoa")
+    try:
+        import sessionenv
+        sessionenv.desktop_works()
+    except ImportError:
+        pass
+    finally:
+        sys.path.remove("/usr/lib/stoa")
 
 
 def windows_entry():

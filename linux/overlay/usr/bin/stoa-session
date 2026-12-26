@@ -1,10 +1,20 @@
 #!/bin/sh
 # Start the Stoa desktop (labwc compositor + Stoa shell components).
 #
-# Virtual and older GPUs often expose a DRM device without working 3D acceleration, which makes
-# the compositor fail to create its renderer and the session end immediately (you land back on
-# the login screen). So: use software rendering in virtual machines, and if the compositor still
-# dies right after starting, retry with software rendering instead of giving up.
+# Signing in should always end on a working desktop, never back on the login screen. So if the desktop doesn't
+# start, or stops within its first minute, it's started again here (once more the same way if it stopped almost at once,
+# then with safer settings each time):
+#   normal  this PC's graphics card draws the desktop, at the screen's fastest refresh rate
+#   safe    software drawing and pointer, at the screen's own refresh rate
+#   other   the same, on Stoa's other graphics engine
+# A desktop that started but can't be seen or used (a black screen, no pointer) looks fine from here, so
+# ~/.cache/stoa/sign-in also remembers whether the last one was confirmed to work: someone opened an app or left
+# through the Stoa menu (sessionenv.py), or it ran for a few minutes. If it wasn't, this sign-in starts in safe mode,
+# and Stoa Doctor explains why, with a button to go back to normal.
+#
+#   stoa-session          the normal choice at the login screen
+#   stoa-session --safe   "Stoa (safe graphics)": safe mode, whatever happened before
+#   stoa-session --x11    "Stoa (compatibility graphics)": inside Xorg, for PCs without a graphics driver
 export XDG_CURRENT_DESKTOP=Stoa:wlroots
 export XDG_SESSION_DESKTOP=stoa
 export XDG_SESSION_TYPE=wayland
@@ -19,21 +29,38 @@ export WLR_RENDERER_ALLOW_SOFTWARE=1
 export __GL_SHADER_DISK_CACHE=1 __GL_SHADER_DISK_CACHE_SIZE=10737418240 __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
 export MESA_SHADER_CACHE_MAX_SIZE=10G
 
-LOG="${XDG_CACHE_HOME:-$HOME/.cache}/stoa-session.log"
-STOA_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/stoa"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}"
+STOA_CACHE="$CACHE/stoa"
+LOG="$CACHE/stoa-session.log"
+PROBLEMS="$STOA_CACHE/sign-in-problems.log"  # one line for each time the desktop didn't start or stopped
+SIGN_IN="$STOA_CACHE/sign-in"                # "<starting|ok|retry|safe:reason> <what it was tried with>"
+SLOW="$STOA_CACHE/software-rendering"        # why a real PC is drawing in software, for Stoa Doctor
+NO_PICTURE="$STOA_CACHE/no-picture"          # left by stoa-display-follow: the desktop couldn't use any screen
 ENGINE_STATE="$STOA_CACHE/engine"
 NEW_ENGINE=/usr/lib/stoa/compositor/bin/labwc
-mkdir -p "$(dirname "$LOG")" "$STOA_CACHE"
+mkdir -p "$STOA_CACHE" 2>/dev/null
+problem() { ( echo "$(date '+%F %T') $*" >> "$PROBLEMS" ) 2>/dev/null; }
 # The new graphics engine's last trial was never confirmed: keep that session's log for Stoa Doctor and Stoa AI.
 [ "$(cat "$ENGINE_STATE" 2>/dev/null)" = trying ] && cp "$LOG" "$STOA_CACHE/engine-failed.log" 2>/dev/null
-: > "$LOG"
+# Keep the logs of the last few sign-ins: the one that shows a problem is often not the latest.
+for i in 4 3 2 1; do
+  [ -f "$LOG.$i" ] && mv -f "$LOG.$i" "$LOG.$((i + 1))" 2>/dev/null
+done
+[ -f "$LOG" ] && mv -f "$LOG" "$LOG.1" 2>/dev/null
+# Carry on without a log if it can't be written (a full or damaged drive): that mustn't stop anyone signing in.
+( : > "$LOG" ) 2>/dev/null || LOG=/dev/null
 log() { echo "[$(date '+%H:%M:%S')] $*" >> "$LOG"; }
+save() { ( echo "$2" > "$1" ) 2>/dev/null; }
+seconds() { cut -d. -f1 /proc/uptime; }  # not the clock: that can jump when the PC gets the time from the internet
 
-virt="$(systemd-detect-virt 2>/dev/null || echo none)"
-log "Stoa session starting (virt=$virt)"
+# "none" on a real PC - where it also fails, so don't add "|| echo none": that gives "none" twice, which made every
+# real PC count as a virtual machine, with software drawing and nothing to fall back on.
+virt="$(systemd-detect-virt 2>/dev/null)"
+[ -n "$virt" ] || virt=none
+log "Stoa session starting (version $(cat /usr/share/stoa/VERSION 2>/dev/null), virt=$virt, kernel $(uname -r))"
 ls -l /dev/dri >> "$LOG" 2>&1
 
-if [ "$virt" != "none" ]; then
+if [ "$virt" != none ]; then
   # VirtualBox, VMware, Hyper-V, QEMU/KVM...: reliable software rendering, no hardware cursor.
   export WLR_RENDERER=pixman
   export WLR_NO_HARDWARE_CURSORS=1
@@ -59,8 +86,9 @@ fi
 
 # NVIDIA's driver: keep the hardware pointer - a software pointer makes the whole screen redraw on every mouse
 # movement (1000 times a second with a gaming mouse), which made menus judder on NVIDIA.
+nvidia="$(cat /sys/module/nvidia/version 2>/dev/null)"
 if [ -d /sys/module/nvidia_drm ]; then
-  log "NVIDIA driver $(cat /sys/module/nvidia/version 2>/dev/null) (modeset=$(cat /sys/module/nvidia_drm/parameters/modeset 2>/dev/null))"
+  log "NVIDIA driver $nvidia (modeset=$(cat /sys/module/nvidia_drm/parameters/modeset 2>/dev/null))"
 fi
 
 # Graphics settings for this PC, if any (Settings > Display > Graphics compatibility, or by hand), one per line:
@@ -77,15 +105,15 @@ for f in /etc/stoa/session.env "${XDG_CONFIG_HOME:-$HOME/.config}/stoa/session.e
 done
 
 # Remember when a real PC (not a VM) is drawing in software: Stoa Doctor explains and offers the driver fix.
-SLOW="${XDG_CACHE_HOME:-$HOME/.cache}/stoa/software-rendering"
-mkdir -p "$(dirname "$SLOW")"
 rm -f "$SLOW"
-[ "$virt" = none ] && [ "${WLR_RENDERER:-}" = pixman ] && echo "no-render-node" > "$SLOW"
+# (A missing NVIDIA driver comes first: installing it is what fixes the rest.)
+slow() { [ "$virt" = none ] && ! grep -qs '^nvidia' "$SLOW" && save "$SLOW" "$1"; }
+[ "${WLR_RENDERER:-}" = pixman ] && slow no-render-node
 if [ "$virt" = none ] && lspci -n 2>/dev/null | grep -qE ' 03[0-9a-f]{2}: 10de:'; then
-  if [ ! -d /sys/module/nvidia ] && [ ! -d /sys/module/nouveau ]; then
-    echo "nvidia-no-driver" > "$SLOW"
+  if [ -z "$nvidia" ] && [ ! -d /sys/module/nouveau ]; then
+    slow nvidia-no-driver
   elif [ "$(cat /sys/module/nvidia_drm/parameters/modeset 2>/dev/null)" = N ]; then
-    echo "nvidia-modeset-off" > "$SLOW"
+    slow nvidia-modeset-off
   fi
 fi
 
@@ -93,7 +121,7 @@ fi
 # frames in step with NVIDIA's driver (explicit sync) - when it's switched on in Settings > Display. Each new trial
 # has to be confirmed after signing in (stoa-engine-check asks). If it isn't, or the engine crashes, Stoa goes back
 # to the standard engine and Stoa Doctor explains why.
-engine=standard
+step=normal
 if [ "${STOA_ENGINE:-standard}" = new ]; then
   state="$(cat "$ENGINE_STATE" 2>/dev/null)"
   if [ ! -x "$NEW_ENGINE" ]; then
@@ -102,54 +130,155 @@ if [ "${STOA_ENGINE:-standard}" = new ]; then
     case "$state" in
       failed*) log "the new graphics engine was switched off after a problem ($state): using the standard one" ;;
       trying) log "the new graphics engine wasn't confirmed last time: going back to the standard one"
-              echo "failed not-confirmed" > "$ENGINE_STATE" ;;
-      *) engine=new
-         [ "$state" = ok ] || echo trying > "$ENGINE_STATE" ;;
+              save "$ENGINE_STATE" "failed not-confirmed" ;;
+      *) step=new ;;
     esac
   fi
 fi
 
-# labwc 0.7 only reads menu.xml from its active config directory, so point it at
-# Stoa's system config unless the user has made their own.
-use_engine() {
-  bin=labwc
-  [ "$1" = new ] && bin="$NEW_ENGINE"
-  if [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/labwc" ]; then
+# A refresh rate that stoa-display-follow was switching to when the desktop stopped: don't use it again.
+# (True if there was one.)
+rate_failed() {
+  found=1
+  for f in "$STOA_CACHE"/refresh/*; do
+    [ "$(cat "$f" 2>/dev/null)" = "$1" ] || continue
+    save "$f" failed && { found=0; log "won't use this refresh rate again: ${f##*/}"; }
+  done
+  return $found
+}
+
+# Which settings to start with. What it was tried with is remembered too: a new kernel, graphics driver or Mesa
+# may fix (or break) things, so after one of those everything starts afresh.
+mesa="$(dpkg-query -W -f '${Version}\n' libgl1-mesa-dri 2>/dev/null | head -n 1)"  # (two lines if Steam's 32-bit one is in)
+setup="$(uname -r)/nvidia-${nvidia:-none}/mesa-${mesa:-none}/1"
+was='' tried_with=''
+[ -r "$SIGN_IN" ] && read -r was tried_with < "$SIGN_IN"
+[ "$tried_with" = "$setup" ] || was=''
+rate_failed trying
+if [ "$1" = "--safe" ]; then
+  log "safe graphics were chosen at the login screen"
+  slow asked
+  step=safe
+elif [ "$virt" = none ]; then
+  case "$was" in
+    starting)  # the PC was switched off within minutes, and nobody had opened an app: a black or frozen screen?
+      log "the last desktop was never confirmed to work: using safe graphics"
+      rate_failed ok
+      if [ "$step" = new ]; then  # the new engine was on: that's the likely cause, so go back to the standard one
+        save "$ENGINE_STATE" "failed not-confirmed"
+        step=normal
+      else
+        save "$SIGN_IN" "safe:not-confirmed $setup"
+        slow not-confirmed
+        step=safe
+      fi ;;
+    safe:*)
+      log "using safe graphics (${was#safe:})"
+      slow "${was#safe:}"
+      step=safe ;;
+  esac
+fi
+
+# Stoa's helpers left behind by a desktop that stopped (labwc gives them its LABWC_PID) would double up in the next one:
+# two taskbars, two menus. Other programs are left alone; people may have meant to keep those running.
+tidy_up() {
+  for f in $(grep -lzs '^LABWC_PID=' /proc/[0-9]*/environ); do
+    pid=${f#/proc/}; pid=${pid%/environ}
+    desktop="$( { tr '\0' '\n' < "$f" | sed -n 's/^LABWC_PID=//p'; } 2>/dev/null)"
+    [ -n "$desktop" ] && [ ! -d "/proc/$desktop" ] || continue
+    { tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null |
+      grep -qE '(^|/usr/bin/|/usr/lib/stoa/)(stoa-[a-z-]+|mako|lxpolkit|swayidle|spice-vdagent)( |$)' &&
+      kill "$pid" 2>/dev/null
+  done
+}
+
+run_desktop() {
+  start=$(seconds)
+  (
+    bin=labwc
+    case "$1" in new|other) bin="$NEW_ENGINE" ;; esac
+    # labwc 0.7 only reads menu.xml from its active config directory, so point it at
+    # Stoa's system config unless the user has made their own (which safe mode leaves out).
+    own="${XDG_CONFIG_HOME:-$HOME/.config}/labwc"
+    case "$1" in
+      safe|other)
+        own=''
+        unset WLR_DRM_NO_ATOMIC WLR_DRM_DEVICES GBM_BACKEND
+        export WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1 ;;
+      *) [ "$virt" = none ] && export STOA_FAST_REFRESH=1 ;;
+    esac
     set -- "$bin"
-  else
-    set -- "$bin" -C /etc/xdg/labwc
-  fi
-  echo "$@"
-}
-run_engine() {
-  start=$(date +%s)
-  log "starting: $(use_engine "$engine") (engine=$engine, WLR_RENDERER=${WLR_RENDERER:-auto})"
-  # shellcheck disable=SC2046 # the command is a path and options without spaces
-  $(use_engine "$engine") >> "$LOG" 2>&1
+    { [ -n "$own" ] && [ -d "$own" ]; } || set -- "$@" -C /etc/xdg/labwc
+    log "starting: $* (WLR_RENDERER=${WLR_RENDERER:-auto})"
+    exec "$@"
+  ) >> "$LOG" 2>&1
   rc=$?
-  ran=$(( $(date +%s) - start ))
-  log "labwc exited with code $rc after ${ran}s"
+  ran=$(( $(seconds) - start ))
+  log "labwc exited with code $rc after ${ran}s ($1)"
 }
-run_engine
 
-# The new engine crashed or couldn't start: switch back to the standard engine (straight away, if it never got going).
-if [ "$engine" = new ] && [ "$rc" -ne 0 ]; then
-  if [ "$ran" -lt 15 ]; then reason=start; else reason=crashed; fi
-  echo "failed $reason (exit code $rc)" > "$ENGINE_STATE"
-  cp "$LOG" "$STOA_CACHE/engine-failed.log" 2>/dev/null
-  if [ "$reason" = start ]; then
-    log "the new graphics engine couldn't start: starting the standard one"
-    engine=standard
-    run_engine
+# Later than the first minute the screen may have been locked, so then it's back to the login screen after all.
+stopped() { { [ "$rc" -ne 0 ] && [ "$ran" -lt 60 ]; } || [ "$ran" -lt 3 ] || [ -e "$NO_PICTURE" ]; }
+
+# The login screen's X server is still closing at this point. Let it finish: only one program at a time can drive the
+# screen, and NVIDIA's driver doesn't always hand it over cleanly.
+for _ in $(seq 1 25); do
+  pgrep -x Xorg >/dev/null 2>&1 || break
+  sleep 0.2
+done
+
+tidy_up
+again=''
+while [ -n "$step" ]; do
+  if [ "$step" = new ] && [ "$(cat "$ENGINE_STATE" 2>/dev/null)" != ok ]; then
+    save "$ENGINE_STATE" trying
   fi
-fi
+  if [ "$step" = normal ] || [ "$step" = new ]; then
+    save "$SIGN_IN" "starting $setup"
+    sync "$SIGN_IN" 2>/dev/null &  # onto the drive now: with a black screen, people soon switch the PC off
+    # Still running after this long: it works.
+    ( sleep 240
+      kill -0 $$ && [ "$(cat "$SIGN_IN")" = "starting $setup" ] && save "$SIGN_IN" "ok $setup" ) >/dev/null 2>&1 &
+  fi
+  rm -f "$NO_PICTURE"
+  run_desktop "$step"
+  stopped || break
+  problem "$step: labwc exited with code $rc after ${ran}s$([ -e "$NO_PICTURE" ] && echo ' (no picture)')"
+  next=''
+  if rate_failed trying; then
+    next=$step
+  elif [ "$ran" -lt 10 ] && [ -z "$again" ] && [ "$step" != safe ]; then
+    again=yes  # bad timing is more likely than bad graphics, so try the same once more
+    next=$step
+  else
+    case "$step" in
+      new) next=normal
+           save "$ENGINE_STATE" "failed start (exit code $rc)"
+           cp "$LOG" "$STOA_CACHE/engine-failed.log" 2>/dev/null ;;
+      normal) next=safe
+              slow gpu-renderer-failed
+              # Once can be bad luck. Twice in a row: stay in safe mode until something changes.
+              if [ "$was" = retry ]; then save "$SIGN_IN" "safe:gpu-renderer-failed $setup"
+              else save "$SIGN_IN" "retry $setup"; fi ;;
+      safe) [ -x "$NEW_ENGINE" ] && next=other ;;
+    esac
+  fi
+  step=$next
+  [ -n "$step" ] && { log "starting the desktop again ($step)"; tidy_up; sleep 1; }
+done
+rm -f "$NO_PICTURE"
 
-# Crashed straight away? Retry once with software rendering and no hardware cursor.
-if [ "$rc" -ne 0 ] && [ "$ran" -lt 15 ] && [ "${WLR_RENDERER:-}" != "pixman" ]; then
-  export WLR_RENDERER=pixman
-  export WLR_NO_HARDWARE_CURSORS=1
-  log "retrying with software rendering"
-  [ "$virt" = none ] && echo "gpu-renderer-failed" > "$SLOW"
-  run_engine
+if [ "$rc" -ne 0 ] && [ -n "$step" ]; then
+  # It worked, then stopped later on.
+  problem "$step: labwc exited with code $rc after ${ran}s"
+  if [ "$step" = new ]; then
+    save "$ENGINE_STATE" "failed crashed (exit code $rc)"
+    cp "$LOG" "$STOA_CACHE/engine-failed.log" 2>/dev/null
+  fi
+elif [ "$(cat "$SIGN_IN" 2>/dev/null)" = "starting $setup" ] &&
+     [ "$(systemctl is-system-running 2>/dev/null)" != stopping ]; then
+  # Signed out soon after signing in. (Not when the PC is shutting down: with a black screen that's what the power
+  # button does.)
+  save "$SIGN_IN" "ok $setup"
 fi
-exit $rc
+exit "$rc"
