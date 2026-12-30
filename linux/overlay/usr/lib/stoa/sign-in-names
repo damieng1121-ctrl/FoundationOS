@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs before each text sign-in screen (Ctrl+Alt+F3). "login:" there wants the username, but the normal login screen
+# only shows full names, so people type those and are told "Login incorrect". List the usernames above "login:"
+# (/etc/issue.d/50-stoa-names.issue points here).
+out=/run/stoa-sign-in-names
+getent passwd | awk -F: '
+  $3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ {
+    name = $5; sub(/,.*/, "", name); gsub(/[\\[:cntrl:]]/, "", name)
+    list = list "    " $1 (name != "" && name != $1 ? "  (" name ")" : "") "\n"; n++
+  }
+  END { if (n && n <= 8) printf "\n  Sign in with your username, in small letters:\n%s\n", list }' > "$out.new" &&
+  mv "$out.new" "$out"
