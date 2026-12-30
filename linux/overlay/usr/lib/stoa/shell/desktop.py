@@ -1,7 +1,6 @@
 """The Stoa desktop: wallpaper, desktop icons and the desktop context menu."""
+import contextlib
 import os
-import shutil
-import subprocess
 
 import gi
 
@@ -33,8 +32,8 @@ def desktop_dir():
 
 
 class Item:
-    def __init__(self, name, gicon, open_fn, path=None, system=False):
-        self.name, self.gicon, self.open_fn, self.path, self.system = name, gicon, open_fn, path, system
+    def __init__(self, name, gicon, open_fn, path=None, system=False, app=None):
+        self.name, self.gicon, self.open_fn, self.path, self.system, self.app = name, gicon, open_fn, path, system, app
 
 
 class Desktop(Gtk.Window):
@@ -67,9 +66,11 @@ class Desktop(Gtk.Window):
         self._pix_size = None
         self.selected = None
         self.load_wallpaper()
-        self.connect("size-allocate", lambda w, a: self._layout())
+        self.buttons = []
+        # Afterwards, not at once: GTK loses track of icons that move while it's giving everything its place.
+        self.connect("size-allocate", lambda *_: GLib.idle_add(self._layout))
         mon = Gio.File.new_for_path(desktop_dir()).monitor_directory(Gio.FileMonitorFlags.NONE, None)
-        mon.connect("changed", lambda *a: GLib.timeout_add(300, self._refresh_once))
+        mon.connect("changed", self._changed)
         self._mon = mon
         self._pending = False
         self.refresh()
@@ -117,9 +118,12 @@ class Desktop(Gtk.Window):
                 continue
             p = os.path.join(d, name)
             if name.endswith(".desktop"):
-                a = Gio.DesktopAppInfo.new_from_filename(p)
+                try:
+                    a = Gio.DesktopAppInfo.new_from_filename(p)
+                except TypeError:   # damaged, or its program is gone: shown as a file, so that it can be deleted
+                    a = None
                 if a:
-                    items.append(Item(a.get_name(), apps.icon_for(a), lambda a=a: apps.launch(a), path=p))
+                    items.append(Item(a.get_name(), apps.icon_for(a), lambda a=a: apps.launch(a), path=p, app=a))
                     continue
             f = Gio.File.new_for_path(p)
             try:
@@ -135,16 +139,34 @@ class Desktop(Gtk.Window):
         t = os.path.join(GLib.get_user_data_dir(), "Trash", "files")
         return os.path.isdir(t) and bool(os.listdir(t))
 
+    def _contents(self):
+        """Changes when an icon would: not each time that a file which is being copied has grown."""
+        there = []
+        with contextlib.suppress(OSError), os.scandir(desktop_dir()) as d:
+            for e in d:
+                with contextlib.suppress(OSError):
+                    st = e.stat(follow_symlinks=False)
+                    there.append((e.name, st.st_size > 0, st.st_mtime_ns if e.name.endswith(".desktop") else 0))
+        return sorted(there), self._trash_full()
+
+    def _changed(self, *_):
+        if not self._pending:
+            self._pending = True
+            GLib.timeout_add(300, self._refresh_once)
+
     def _refresh_once(self):
-        self.refresh()
+        self._pending = False
+        if self._contents() != self._shown:
+            self.refresh()
         return False
 
     def refresh(self):
+        self._shown = self._contents()
+        items = self._items()
         for c in self.fixed.get_children():
             c.destroy()
-        self.items = self._items()
-        self.buttons = []
-        for it in self.items:
+        self.items, self.buttons, self.selected = items, [], None
+        for i, it in enumerate(items):
             ev = theme.css(Gtk.EventBox(), "fs-desk-icon")
             ev.set_visible_window(False)
             v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -160,17 +182,22 @@ class Desktop(Gtk.Window):
             ev.add(v)
             ev.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
             ev.connect("button-press-event", self._item_press, it, frame)
-            ev.frame = frame
-            self.fixed.put(ev, 0, 0)
+            ev.frame, ev.place = frame, self._place(i)
+            self.fixed.put(ev, *ev.place)
             self.buttons.append(ev)
-        self._layout()
         self.fixed.show_all()
 
+    def _place(self, i):
+        h = self.get_allocated_height()
+        rows = max(1, ((h if h > 1 else 800) - 90) // CELL_H)
+        return 12 + (i // rows) * CELL_W, 12 + (i % rows) * CELL_H
+
     def _layout(self):
-        h = self.get_allocated_height() or 800
-        rows = max(1, (h - 90) // CELL_H)
-        for i, b in enumerate(getattr(self, "buttons", [])):
-            self.fixed.move(b, 12 + (i // rows) * CELL_W, 12 + (i % rows) * CELL_H)
+        for i, b in enumerate(self.buttons):
+            if b.place != self._place(i):
+                b.place = self._place(i)
+                self.fixed.move(b, *b.place)
+        return False
 
     def _select(self, frame):
         if self.selected:
@@ -198,6 +225,8 @@ class Desktop(Gtk.Window):
                 d = Gtk.MenuItem(label="Delete")
                 d.connect("activate", lambda *_: (Gio.File.new_for_path(it.path).trash(None), self.refresh()))
                 m.append(d)
+            if it.app:
+                apps.add_windows_options(m, it.app)
             m.show_all()
             m.popup_at_pointer(ev)
         return True
