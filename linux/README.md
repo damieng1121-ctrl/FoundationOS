@@ -226,9 +226,18 @@ first time (about 600 MB); see [Windows programs](#windows-programs).
 - **Store → Razer devices** (`stoa install razer`) installs **OpenRazer** (the open-source Razer driver,
   built for the running kernel with DKMS - verified against the Stoa 7.0 kernel: keyboards, mice, Kraken
   headsets, accessories) and **Polychromatic** (from its developers' PPA): lighting effects, per-key colours,
-  brightness, DPI, polling rate and battery. Synapse profiles can't be imported - recreate the effect in
-  Polychromatic once. **OpenRGB** (also in the Store) covers mixed brands (Corsair, Logitech, SteelSeries,
-  motherboards, RAM).
+  brightness, DPI, polling rate and battery. **OpenRGB** (also in the Store) covers mixed brands (Corsair,
+  Logitech, SteelSeries, motherboards, RAM).
+- **A new installation starts without that driver**, so Stoa offers it when one of the Razer devices that
+  OpenRazer knows is plugged in: in the welcome window, in Razer profiles, in Task Manager > Health, and in
+  one notification. The code is in `/usr/lib/stoa/razer.py`. Without the driver these devices type and click
+  as usual, but their lights stay as they are.
+- **Razer profiles** (`stoa-razer-import`) opens a Synapse 2 export (`.RazerSynapse`), shows each profile and
+  puts it on the keyboard, at every start-up if you like: basic effects as well as animated Chroma Studio
+  layers. It looks for exports in the usual folders of this PC and of the other drives that are open, and for
+  the profiles that a previous Stoa kept there.
+- **Only the Stoa kernel gets the driver** (`/etc/dkms/openrazer-driver.conf`). Ubuntu's version of it doesn't
+  build for all of Ubuntu's own kernels, and one failed build would make the whole installation fail.
 - **No more freezing:** Razer devices (USB vendor 1532) are kept out of USB power saving
   (`/usr/lib/udev/rules.d/70-stoa-razer.rules`), the usual cause of a Razer keyboard or mouse freezing on
   Linux, and lighting apps can reach them without administrator rights. If an 8000 Hz "HyperPolling" mouse

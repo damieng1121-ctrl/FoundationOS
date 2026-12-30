@@ -35,11 +35,12 @@ def _human(n):
 class Issue(dict):
     """id, title (short), detail (plain words), severity (warning|problem|tip), fix_label (None = ask Stoa AI).
 
-    A tip is a suggestion, not a problem: it shows in Health but never pops up a notification."""
+    A tip is a suggestion, not a problem: it shows in Health but doesn't pop up a notification, or only the first time
+    if once is true."""
 
-    def __init__(self, id, title, detail, severity="warning", fix_label=None, ai_context=""):
+    def __init__(self, id, title, detail, severity="warning", fix_label=None, ai_context="", once=False):
         super().__init__(id=id, title=title, detail=detail, severity=severity, fix_label=fix_label,
-                         ai_context=ai_context)
+                         ai_context=ai_context, once=once)
 
 
 # ------------------------------------------------------------------ checks
@@ -335,6 +336,13 @@ def check_flatpak_gl():
                  f"({ver}). Without it they can crash or run slowly.", "problem", "Get the add-on")
 
 
+def check_razer():
+    """The lights on Razer devices need a driver, which every new installation starts without."""
+    import razer
+    offer = razer.offer()
+    return offer and Issue("razer", *offer, "tip", "Set up the lights", once=True)
+
+
 def check_restart():
     if os.path.exists("/var/run/reboot-required"):
         return Issue("restart", "Restart to finish a security update",
@@ -381,12 +389,12 @@ def check_shell_crashes():
 
 
 CHECKS = [check_flatpak_gl, check_shell_crashes, check_sign_in, check_graphics, check_graphics_engine, check_restart, check_disk, check_packages, check_services, check_internet, check_audio, check_memory,
-          check_temperature, check_virus_signatures, check_crashes]
+          check_temperature, check_virus_signatures, check_crashes, check_razer]
 NAMES = {"check_flatpak_gl": "Graphics for apps", "check_graphics": "Graphics", "check_graphics_engine": "Graphics engine", "check_restart": "Security updates", "check_disk": "Storage space", "check_packages": "Software updates", "check_services": "System services",
          "check_internet": "Internet", "check_audio": "Sound", "check_memory": "Memory",
          "check_temperature": "Temperature", "check_virus_signatures": "Virus protection",
          "check_crashes": "App crashes", "check_shell_crashes": "Desktop",
-         "check_sign_in": "Signing in"}
+         "check_sign_in": "Signing in", "check_razer": "Razer lights"}
 
 
 def run_checks():
@@ -495,6 +503,13 @@ def fix(issue_id):
     if issue_id == "flatpak-gl":
         ok, msg = get_nvidia_addons()
         return ok, "Done - close Steam completely and open it again." if ok else f"That didn't work: {msg}"
+    if issue_id == "razer":
+        import razer
+        _ensure_polkit_agent()
+        rc, out, err = _run(*razer.SET_UP, timeout=3600)
+        if rc != 0:
+            return False, f"That didn't work: {(out + err).strip()[-400:]}"
+        return True, razer.after() + " To use your lighting from Synapse, open Razer profiles in the Stoa menu."
     if issue_id == "graphics":
         ok, msg = _root("drivers")
         if ok:
@@ -565,6 +580,12 @@ def _quiet():
     return os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "stoa-gamemode"))
 
 
+def _say_it(issue, state):
+    """Each problem once a day. Tips never, or just once if they're worth it."""
+    said = state.get(issue["id"], 0)
+    return issue["once"] and not said if issue["severity"] == "tip" else time.time() - said >= 86400
+
+
 def _save_state(state):
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     with open(STATE, "w") as f:
@@ -590,13 +611,15 @@ def watch(interval=600):
             state = _load_state()
             _nvidia_addons_by_themselves(state)
             for _name, issue in run_checks():
-                if not issue or issue["severity"] == "tip" or time.time() - state.get(issue["id"], 0) < 86400:
+                if not issue or not _say_it(issue, state):
                     continue
                 state[issue["id"]] = time.time()
                 if shutil.which("notify-send"):
-                    subprocess.Popen(["sh", "-c", 'a=$(notify-send -a "Stoa" -i dialog-warning -A default=Open '
+                    icon, do = ("information", "set it up") if issue["severity"] == "tip" else ("warning", "fix it")
+                    subprocess.Popen(["sh", "-c", 'a=$(notify-send -a "Stoa" -i "dialog-$3" -A default=Open '
                                       '--wait "$1" "$2"); [ "$a" = default ] && stoa-taskmgr health', "sh",
-                                      issue["title"], issue["detail"] + "\nClick to fix it."], start_new_session=True)
+                                      issue["title"], f"{issue['detail']}\nClick to {do}.", icon],
+                                     start_new_session=True)
             try:  # new Stoa features: say so once per version
                 import osupdate
                 m = osupdate.check()

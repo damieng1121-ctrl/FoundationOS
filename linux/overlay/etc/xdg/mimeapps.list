@@ -1,5 +1,6 @@
 [Default Applications]
 application/x-stoa-package=stoa-app-installer.desktop
+application/x-razer-synapse=stoa-razer-import.desktop
 application/x-ms-dos-executable=stoa-app-installer.desktop
 application/x-msdownload=stoa-app-installer.desktop
 application/vnd.microsoft.portable-executable=stoa-app-installer.desktop

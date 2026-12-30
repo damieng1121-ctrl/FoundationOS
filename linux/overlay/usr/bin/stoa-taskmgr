@@ -1605,15 +1605,17 @@ def gui(page):
                             False, False, 0)
             self.refresh()
 
-        def refresh(self):
-            self.summary.set_text("Checking this PC…")
+        def refresh(self, done=""):
+            """Check again. done: what was just fixed, and what to do next. It stays until the next check."""
+            self.done = f"✓ {done}\n" if done else ""
+            self.summary.set_text(self.done + "Checking this PC…")
             threading.Thread(target=lambda: GLib.idle_add(self._show, doctor.run_checks()), daemon=True).start()
 
         def _show(self, results):
             for c in self.list.get_children():
                 c.destroy()
             problems = [i for _n, i in results if i and i["severity"] != "tip"]
-            self.summary.set_text("Everything looks good." if not problems else
+            self.summary.set_text(self.done + "Everything looks good." if not problems else self.done +
                                   f"{len(problems)} thing{'s' if len(problems) > 1 else ''} need{'' if len(problems) > 1 else 's'} "
                                   "attention.")
             for name, issue in sorted(results, key=lambda r: r[1] is None):
@@ -1647,12 +1649,12 @@ def gui(page):
 
         def _fix(self, button, issue, status):
             button.set_sensitive(False)
-            status.set_text("Fixing…")
+            status.set_text("Fixing… This can take a few minutes.")
 
             def work():
                 ok, msg = doctor.fix(issue["id"])
                 GLib.idle_add(lambda: (status.set_text(("✓ " if ok else "") + msg), button.set_sensitive(True),
-                                       GLib.timeout_add_seconds(2, lambda: (self.refresh(), False)[1]) if ok else None,
+                                       GLib.timeout_add_seconds(2, lambda: (self.refresh(msg), False)[1]) if ok else None,
                                        False)[-1])
             threading.Thread(target=work, daemon=True).start()
 

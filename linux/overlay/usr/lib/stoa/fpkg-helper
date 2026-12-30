@@ -86,13 +86,24 @@ def kernel_headers():
     return subprocess.run(APT + ["install", "dkms", f"linux-headers-{release}"], env=ENV).returncode == 0
 
 
+def limit_razer_driver():
+    """Only build the Razer driver for the Stoa kernel. Ubuntu's driver doesn't build for all of Ubuntu's own kernels
+    (6.8.0-163 is one), and a single failed build makes the installation fail, and later every update of that kernel."""
+    if "stoa" in os.uname().release:
+        os.makedirs("/etc/dkms", exist_ok=True)
+        with open("/etc/dkms/openrazer-driver.conf", "w") as f:
+            f.write('# Written by Stoa: the Razer driver is only needed on the Stoa kernel.\nBUILD_EXCLUSIVE_KERNEL="stoa"\n')
+
+
 def install_razer():
     """Razer keyboards, mice and headsets: OpenRazer (driver + daemon) and Polychromatic (the settings app)."""
     sh(["apt-get", "update"])
     if not kernel_headers():
         sys.exit(f"Can't build the Razer driver for this kernel ({os.uname().release}): its headers aren't "
                  "available. Restart into the Ubuntu kernel (Advanced options at boot) and try again.")
+    limit_razer_driver()
     sh(APT + ["install", "openrazer-meta"])  # driver (built with DKMS), daemon, Python library
+    subprocess.run(["dkms", "autoinstall", "-k", os.uname().release], env=ENV)  # if it was there, but for another kernel
     # Polychromatic, the Razer settings app, comes from its developers' Ubuntu PPA.
     r = subprocess.run(["add-apt-repository", "-y", "ppa:polychromatic/stable"], env=ENV)
     if r.returncode == 0 and subprocess.run(APT + ["install", "polychromatic"], env=ENV).returncode == 0:
@@ -492,6 +503,8 @@ def main():
     elif op == "extras":
         extras()
     elif op == "refresh":
+        if os.path.isdir("/var/lib/dkms/openrazer-driver"):
+            limit_razer_driver()  # installed by an older Stoa
         sh(["apt-get", "update"])
         extras()
         try:  # automatic Stoa feature updates, when turned on (Updates app)

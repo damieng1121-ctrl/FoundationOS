@@ -12,6 +12,7 @@ animated by Stoa key by key. Keypress-triggered layer effects (reactive/ripple i
 keyboard access Stoa doesn't take, so those layers are shown as their resting colour.
 """
 import colorsys
+import glob
 import json
 import math
 import os
@@ -117,6 +118,54 @@ def parse_export(path):
     return sorted(profiles, key=lambda p: p["name"])
 
 
+def read_profiles(path):
+    """The profiles in a Synapse export, or in a folder where Stoa kept them (on another drive, say)."""
+    if not os.path.isdir(path):
+        return parse_export(path)
+    profiles = list(saved(folder=path).values())
+    if not profiles:
+        raise ValueError("no profiles found in this folder")
+    return sorted(profiles, key=lambda p: p["name"])
+
+
+def backups():
+    """Synapse exports, and profiles that another Stoa kept, where people usually have them, on this drive and on the
+    others that are open: [(path, name, where it is)]."""
+    homes = [(os.path.expanduser("~"), "")]
+    try:
+        with open("/proc/self/mounts") as f:
+            mounts = [line.split()[1].replace("\\040", " ") for line in f]
+    except OSError:
+        mounts = []
+    for m in mounts:
+        if m.startswith(("/media/", "/mnt/", "/run/media/")):
+            drive = os.path.basename(m)   # its name, or a long number if it has none
+            drive = "on another drive" if re.fullmatch("[0-9A-Fa-f-]{9,}", drive) else f"on the drive {drive}"
+            homes += [(d, drive) for d in [m, *glob.glob(glob.escape(m) + "/home/*"),
+                                           *glob.glob(glob.escape(m) + "/Users/*")]]
+    out, seen = [], set()
+
+    def add(path, name, place, drive):
+        where = " ".join(filter(None, (place and f"in {place}", drive))) or "in your home folder"
+        out.append((path, name, where[0].upper() + where[1:]))
+
+    for home, drive in homes:
+        for place in ("Downloads", "Documents", "Desktop", ""):
+            for path in sorted(glob.glob(os.path.join(glob.escape(home), place, "*.[Rr][Aa][Zz][Ee][Rr][Ss]*"))):
+                name = os.path.basename(path)
+                try:
+                    known = (name, os.path.getsize(path))
+                except OSError:
+                    continue
+                if name.lower().endswith(".razersynapse") and known not in seen:
+                    seen.add(known)
+                    add(path, name, place, drive)
+        kept = os.path.join(home, ".config", "stoa", "razer")
+        if drive and glob.glob(glob.escape(kept) + "/*.json"):
+            add(kept, "Your Razer profiles from another Stoa", "", drive)
+    return out
+
+
 def is_custom(p):
     return p["mode"] == "ADVANCED" and bool(p["layers"])
 
@@ -126,7 +175,11 @@ def describe(p):
         kinds = sorted({g["type"].title() for lay in p["layers"] for g in lay["groups"].values()})
         return f"Custom Chroma Studio lighting: {len(p['layers'])} layer(s) - {', '.join(kinds)}"
     b = p["basic"]
-    col = f" in {'rgb(%d,%d,%d)' % b['colors'][0]}" if b["colors"] and b["effect"] in ("STATIC", "BREATHING", "REACTIVE", "RIPPLE") else ""
+    if not b["enabled"]:
+        return "Lights off"
+    col = ""
+    if b["colors"] and b["effect"] in ("STATIC", "BREATHING", "REACTIVE", "RIPPLE"):
+        col = " in rgb({},{},{})".format(*b["colors"][0])
     return f"{b['effect'].title()}{col}, brightness {b['brightness']}%"
 
 
@@ -193,6 +246,8 @@ def static_preview(p):
         return frame(p, 0.6)
     b = p["basic"]
     out = {}
+    if not b["enabled"]:
+        return out
     for r in range(ROWS):
         for c in range(COLS):
             if b["effect"] in ("WAVE", "SPECTRUM"):
@@ -212,7 +267,8 @@ def keyboard():
     try:
         from openrazer.client import DeviceManager
     except ImportError:
-        raise RuntimeError("Razer support isn't installed. Install 'Razer devices' from the Stoa Store, then restart.")
+        raise RuntimeError("The lights need a driver first. Choose 'Set up' in Razer profiles, or install 'Razer devices' "
+                           "from the Stoa Store.")
     try:
         dm = DeviceManager()
     except Exception:
@@ -275,16 +331,15 @@ def run_custom(dev, p, seconds=None):
         time.sleep(0.05)
 
 
-def saved(name=None):
-    os.makedirs(CONFIG, exist_ok=True)
+def saved(name=None, folder=CONFIG):
     out = {}
-    for fn in os.listdir(CONFIG):
-        if fn.endswith(".json"):
-            try:
-                p = json.load(open(os.path.join(CONFIG, fn)))
-                out[p["name"]] = p
-            except (OSError, ValueError, KeyError):
-                pass
+    for path in glob.glob(glob.escape(folder) + "/*.json"):
+        try:
+            with open(path) as f:
+                p = json.load(f)
+            out[p["name"]] = p
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
     return out if name is None else out.get(name)
 
 
@@ -325,6 +380,7 @@ def gui(path=None):
     import gi
     gi.require_version("Gtk", "3.0")
     from gi.repository import GLib, Gtk
+    import razer
     import stoa_ui as ui
 
     ui.apply_css()
@@ -348,6 +404,29 @@ def gui(path=None):
     outer.pack_start(head, False, False, 0)
     status = ui.css(Gtk.Label(xalign=0, wrap=True), "f-muted")
     outer.pack_start(status, False, False, 0)
+
+    def action(title, text, label, do):
+        """A card with a button."""
+        c = ui.css(Gtk.Box(spacing=14), "f-card")
+        v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        v.pack_start(ui.css(Gtk.Label(label=title, xalign=0, wrap=True), "f-h2"), False, False, 0)
+        v.pack_start(ui.css(Gtk.Label(label=text, xalign=0, wrap=True), "f-muted"), False, False, 0)
+        c.pack_start(v, True, True, 0)
+        b = ui.css(Gtk.Button(label=label, valign=Gtk.Align.CENTER), "f-primary")
+        b.connect("clicked", lambda *_: do())
+        c.pack_end(b, False, False, 0)
+        return c
+
+    # Every new installation starts without the driver for the lights.
+    offer = razer.offer()
+    if offer:
+        def done(rc):
+            if rc == 0:
+                setup.destroy()
+                status.set_text(razer.after())
+        setup = action(*offer, "Set up", lambda: ui.CommandRunner(win, "Setting up your Razer lights",
+                                                                  razer.SET_UP, on_done=done, compact=True))
+        outer.pack_start(setup, False, False, 0)
     sw = Gtk.ScrolledWindow(vexpand=True)
     sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
     listbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -387,17 +466,22 @@ def gui(path=None):
         if runner["proc"]:
             runner["proc"].terminate()
             runner["proc"] = None
-        subprocess.run(["pkill", "-f", "stoa-razer-import run"], capture_output=True)
+        subprocess.run(["pkill", "-f", "stoa-razer-import (run|apply)"], capture_output=True)  # it may play one already
         if startup:
             set_startup(p["name"])
         try:
             if is_custom(p):
-                runner["proc"] = subprocess.Popen(["stoa-razer-import", "apply", p["name"]], start_new_session=True)
+                keyboard()  # says what's missing, if something is
+                runner["proc"] = subprocess.Popen(["stoa-razer-import", *(["run"] if startup else ["apply", p["name"]])],
+                                                  start_new_session=True)
                 status.set_text(f"'{p['name']}' is playing on your keyboard." +
                                 ("" if startup else " Tick 'At start-up' to keep it after restarting."))
             else:
                 apply(p)
                 status.set_text(f"'{p['name']}' is on your keyboard.")
+            if subprocess.run(["pgrep", "-xi", "openrgb"], capture_output=True).returncode == 0:
+                status.set_text(status.get_text() + " OpenRGB is open and can change the lights as well, so close it "
+                                "if they don't stay like this.")
         except RuntimeError as e:
             status.set_text(str(e))
 
@@ -425,12 +509,13 @@ def gui(path=None):
 
     def load(fn):
         try:
-            profiles = parse_export(fn)
+            profiles = read_profiles(fn)
         except (OSError, ValueError, zipfile.BadZipFile, ET.ParseError) as e:
             status.set_text(f"That file couldn't be read as a Razer Synapse export ({e}). Synapse 2 exports "
                             "(.RazerSynapse) work; Synapse 3/4 cloud profiles can't be exported in a readable form.")
             return
-        status.set_text(f"{len(profiles)} profile(s) for {profiles[0]['device']}. Previews show how each looks.")
+        status.set_text(f"{len(profiles)} profile{'s' if len(profiles) > 1 else ''} for {profiles[0]['device']}. "
+                        "The pictures show how each looks.")
         show(profiles)
 
     def choose(*_):
@@ -454,7 +539,12 @@ def gui(path=None):
         status.set_text("Your imported profiles:")
         show(sorted(already, key=lambda p: p["name"]))
     else:
-        status.set_text("Open a Synapse export to start. In Synapse 2 on Windows: Profiles > Export.")
+        found = backups()
+        status.set_text("Open a Synapse export to start. In Synapse 2 on Windows: Profiles > Export. " +
+                        ("Found on this PC:" if found else "If yours is on another drive, open that drive in Files, then "
+                         "open Razer profiles again."))
+        for where in found:
+            listbox.pack_start(action(*where[1:], "Open", lambda path=where[0]: load(path)), False, False, 0)
     win.show_all()
     Gtk.main()
 
@@ -474,14 +564,16 @@ def main():
             apply(p)
         elif a and a[0] == "run":
             name = open(ACTIVE).read().strip() if os.path.exists(ACTIVE) else ""
-            p = saved(name)
-            if p:
-                for _ in range(10):  # the Razer service may still be starting at sign-in
-                    try:
-                        apply(p)
-                        break
-                    except RuntimeError:
-                        time.sleep(3)
+            p, tries = saved(name), 10  # the Razer service may still be starting at sign-in
+            while p and tries:
+                since = time.monotonic()
+                try:
+                    apply(p)
+                    break
+                except Exception as e:  # noqa: BLE001 - also when the keyboard is unplugged while a profile plays
+                    print(f"stoa-razer-import: {e}", file=sys.stderr)
+                    tries = 10 if time.monotonic() - since > 60 else tries - 1
+                    time.sleep(3)
         else:
             gui(a[0] if a else None)
     except RuntimeError as e:

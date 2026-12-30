@@ -96,6 +96,20 @@ def main():
                                                               ["pkexec", doctor.HELPER, "drivers"]))
             nv.pack_end(nb, False, False, 0)
             body.pack_start(nv, False, False, 0)
+        # The lights on Razer devices need a driver as well.
+        import razer
+        offer = razer.offer()
+        if offer:
+            rz = ui.css(Gtk.Box(spacing=12), "f-card")
+            rt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            rt.pack_start(ui.css(Gtk.Label(label=offer[0], xalign=0, wrap=True), "f-h2"), False, False, 0)
+            rt.pack_start(ui.css(Gtk.Label(label=offer[1], xalign=0, wrap=True), "f-muted"), False, False, 0)
+            rz.pack_start(rt, True, True, 0)
+            rb = ui.css(Gtk.Button(label="Set up", valign=Gtk.Align.CENTER), "f-primary")
+            rb.connect("clicked", lambda *_: ui.CommandRunner(win, "Setting up your Razer lights", razer.SET_UP,
+                                                              on_done=lambda rc: rc == 0 and rz.hide(), compact=True))
+            rz.pack_end(rb, False, False, 0)
+            body.pack_start(rz, False, False, 0)
         # Coming from Windows: offer to bring files, bookmarks and games across first.
         mig = ui.css(Gtk.Box(spacing=12), "f-card")
         mv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)

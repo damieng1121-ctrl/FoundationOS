@@ -5,4 +5,5 @@ Comment=Import your Razer Synapse lighting profiles and apply them to your Razer
 Exec=stoa-razer-import %f
 Icon=input-keyboard
 Categories=Settings;HardwareSettings;
+MimeType=application/x-razer-synapse;
 Keywords=razer;synapse;chroma;profile;lighting;rgb;import;keyboard;blackwidow;

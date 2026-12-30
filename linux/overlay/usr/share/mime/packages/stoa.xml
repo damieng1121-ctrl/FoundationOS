@@ -5,4 +5,9 @@
     <glob pattern="*.fpkg"/>
     <generic-icon name="package-x-generic"/>
   </mime-type>
+  <mime-type type="application/x-razer-synapse">
+    <comment>Razer Synapse profiles</comment>
+    <glob pattern="*.RazerSynapse"/>
+    <generic-icon name="input-keyboard"/>
+  </mime-type>
 </mime-info>
