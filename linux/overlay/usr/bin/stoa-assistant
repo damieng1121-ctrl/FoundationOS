@@ -19,6 +19,7 @@ gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell, Pango  # noqa: E402
 
 import theme  # noqa: E402
+from popup import to_layer  # noqa: E402
 
 EXTRA_CSS = b"""
 .ai-panel { background-color: rgba(19, 25, 42, 0.985); border-radius: 18px; border: 1px solid rgba(255,255,255,0.08); }
@@ -94,7 +95,7 @@ class Panel(Gtk.Window):
         theme.transparent(self)
         GtkLayerShell.init_for_window(self)
         GtkLayerShell.set_namespace(self, "stoa-ai")
-        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.TOP)
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
         # The compositor keeps it clear of the taskbar already; these are just the gaps around it.
         for e, m in ((GtkLayerShell.Edge.TOP, 8), (GtkLayerShell.Edge.BOTTOM, 0), (GtkLayerShell.Edge.RIGHT, 8)):
             GtkLayerShell.set_anchor(self, e, True)
@@ -102,6 +103,11 @@ class Panel(Gtk.Window):
         GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.ON_DEMAND)
         self.set_size_request(440, -1)
         self.connect("key-press-event", self._key)
+        self.shell = Gio.DBusActionGroup.get(app.get_dbus_connection(), "os.stoa.Shell", "/os/stoa/Shell")
+        self.shell.connect("action-added", self.follow)
+        self.shell.connect("action-state-changed", self.follow)
+        self.shell.list_actions()  # start listening
+        self.connect("notify::is-active", self.follow)
 
         from agent import Agent
         self.agent = Agent(self)
@@ -523,6 +529,12 @@ class Panel(Gtk.Window):
     def _change_key(self):
         self.stack.set_visible_child_name("setup")
         self.key_entry.grab_focus()
+
+    def follow(self, *_):
+        """Step behind a game together with the taskbar, but not while the panel is being used."""
+        state = self.shell.get_action_state("behind")
+        behind = bool(state and state.get_boolean()) and self.get_visible() and not self.is_active()
+        to_layer(self, GtkLayerShell.Layer.BOTTOM if behind else GtkLayerShell.Layer.OVERLAY)
 
     def _key(self, w, ev):
         if ev.keyval == Gdk.KEY_Escape:

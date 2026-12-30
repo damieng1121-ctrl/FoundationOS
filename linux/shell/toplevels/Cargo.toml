@@ -1,12 +1,13 @@
 [package]
 name = "stoa-toplevels"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Reports open windows to Stoa Shell as JSON lines and accepts activate/close/minimize commands on stdin."
 
 [dependencies]
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+x11rb = { version = "0.13", default-features = false, features = ["randr"] }
 
 [profile.release]
 opt-level = "s"

@@ -35,6 +35,9 @@ class Shell(Gtk.Application):
     def do_startup(self):
         Gtk.Application.do_startup(self)
         theme.apply()
+        # Whether the taskbar is behind a game. Stoa AI follows this.
+        self.behind = Gio.SimpleAction.new_stateful("behind", None, GLib.Variant("b", False))
+        self.add_action(self.behind)
         from desktop import Desktop
         from flyouts import CalendarFlyout, QuickSettings, RunDialog
         from startmenu import StartMenu

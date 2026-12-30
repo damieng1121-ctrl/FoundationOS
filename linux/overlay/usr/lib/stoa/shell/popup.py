@@ -1,5 +1,7 @@
 """Base class for shell popups (Start, Quick Settings, Calendar, Run): glass panels above the
 bar that close on Escape or when you click anywhere else."""
+import ctypes
+
 import cairo
 import gi
 
@@ -11,6 +13,21 @@ import theme  # noqa: E402
 # Gap between a popup and the taskbar. The compositor already keeps popups clear of the taskbar's
 # reserved space (its exclusive zone), so this is only the visible gap, not the bar's height.
 TASKBAR_GAP = 0
+
+
+def to_layer(win, layer):
+    """Move a layer window to another layer right away.
+
+    GTK passes the change on with the next frame it draws, but a window that's completely covered (by a game, say) never
+    gets to draw one, so it would never come back to the front. That's why this sends the change itself."""
+    GtkLayerShell.set_layer(win, layer)
+    if not win.get_window():
+        return  # not shown yet
+    gdk, wayland = ctypes.CDLL("libgdk-3.so.0"), ctypes.CDLL("libwayland-client.so.0")
+    gdk.gdk_wayland_window_get_wl_surface.restype = ctypes.c_void_p
+    surface = gdk.gdk_wayland_window_get_wl_surface(ctypes.c_void_p(hash(win.get_window())))
+    if surface:
+        wayland.wl_proxy_marshal(ctypes.c_void_p(surface), ctypes.c_uint32(6))  # wl_surface.commit
 
 
 class Catcher(Gtk.Window):
@@ -39,10 +56,18 @@ class Catcher(Gtk.Window):
         GtkLayerShell.set_namespace(self, "stoa-catcher")
         self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
         self.on_click = None
+        self.bar = 0
         self.connect("button-press-event", self._press)
+        self.connect("size-allocate", self._shape)
         self.connect("draw", lambda _w, cr: (cr.set_source_rgba(0, 0, 0, 0), cr.set_operator(0), cr.paint(), False)[-1])
-        self.connect("realize", lambda w: w.input_shape_combine_region(cairo.Region()))
+        self.connect("realize", self._shape)
         self.show_all()
+
+    def _shape(self, *_):
+        """Take clicks everywhere but on the bar, or, when parked, nowhere: they go straight through."""
+        a = self.get_allocation()
+        area = cairo.RectangleInt(0, 0, a.width, max(0, a.height - self.bar) if self.on_click else 0)
+        self.input_shape_combine_region(cairo.Region(area))
 
     def _press(self, *_):
         cb, self.on_click = self.on_click, None
@@ -50,19 +75,20 @@ class Catcher(Gtk.Window):
             cb()
         return True
 
-    def engage(self, on_click):
-        self.on_click = on_click
-        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.TOP)
-        self.input_shape_combine_region(None)  # the whole screen
+    def engage(self, on_click, bar):
+        self.on_click, self.bar = on_click, bar
+        self._shape()
+        to_layer(self, GtkLayerShell.Layer.OVERLAY)  # the engine hides the top layer while a game fills the screen
 
     def park(self):
         self.on_click = None
-        self.input_shape_combine_region(cairo.Region())  # nothing: clicks go straight through
-        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.BACKGROUND)
+        self._shape()
+        to_layer(self, GtkLayerShell.Layer.BACKGROUND)
 
 
 class Popup(Gtk.Window):
     current = None
+    bar = None  # the taskbar, which comes along when a popup opens over a game
 
     def __init__(self, name, width, height, h_anchor="left", margin=8):
         super().__init__()
@@ -94,8 +120,9 @@ class Popup(Gtk.Window):
         if Popup.current and Popup.current is not self:
             Popup.current.close_popup()
         Popup.current = self
+        self.bar.follow()
         self.catcher = Catcher.shared()
-        self.catcher.engage(self.close_popup)
+        self.catcher.engage(self.close_popup, self.bar.zone)
         self.on_open()
         self.show_all()
         self.after_show()
@@ -114,6 +141,15 @@ class Popup(Gtk.Window):
         self.hide()
         if Popup.current is self:
             Popup.current = None
+            self.bar.follow()
+
+    @classmethod
+    def dismiss(cls):
+        """Close the open popup, if there is one. Returns whether there was."""
+        popup = cls.current
+        if popup:
+            popup.close_popup()
+        return bool(popup)
 
     def on_open(self):
         pass

@@ -10,10 +10,12 @@ HELPER = shutil.which("stoa-toplevels") or "/usr/lib/stoa/stoa-toplevels"
 
 
 class Windows:
-    def __init__(self, on_change):
+    def __init__(self, on_change, on_filled):
         self.on_change = on_change
+        self.on_filled = on_filled
         self.wins = {}  # id -> dict
         self.order = []  # ids, oldest first
+        self.filled = []  # for each screen: whether the window in front fills it
         self.proc = None
         self._pending = None
         self._start()
@@ -45,6 +47,9 @@ class Windows:
         except OSError:
             data = b""
         if not data:
+            self.wins, self.order, self.filled = {}, [], []
+            self._changed()
+            self.on_filled()
             GLib.timeout_add_seconds(2, lambda: (self._start(), False)[1])
             return False
         self.buf += data
@@ -71,6 +76,9 @@ class Windows:
             if ev["id"] in self.order:
                 self.order.remove(ev["id"])
             self._changed()
+        elif ev.get("ev") == "screens":
+            self.filled = ev["filled"]
+            self.on_filled()
 
     def send(self, op, wid):
         if self.proc and self.proc.stdin:
