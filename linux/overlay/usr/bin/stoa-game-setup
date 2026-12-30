@@ -15,19 +15,24 @@
 
 Runs as the user; only opening a drive at start-up asks for an administrator password.
 """
+import contextlib
 import glob
+import html
 import json
 import os
+import random
 import re
+import select
+import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
-import random
 import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 HOME = os.path.expanduser("~")
 DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share")
@@ -55,16 +60,21 @@ def say(msg):
     print(msg, flush=True)
 
 
+def plain(msg):
+    """Text for a zenity window, which takes & and < for markup, and a \\ for the start of something like \\n."""
+    return html.escape(msg, quote=False).replace("\\", "\\\\")
+
+
 def info(msg, title="Game set-up"):
     say(msg)
     if GUI:
-        subprocess.run(["zenity", "--info", "--no-wrap", f"--title={title}", f"--text={msg}"])
+        subprocess.run(["zenity", "--info", "--no-wrap", f"--title={title}", f"--text={plain(msg)}"])
 
 
 def fail(msg):
     print(f"error: {msg}", file=sys.stderr, flush=True)
     if GUI:
-        subprocess.run(["zenity", "--error", "--no-wrap", "--title=Game set-up", f"--text={msg}"])
+        subprocess.run(["zenity", "--error", "--no-wrap", "--title=Game set-up", f"--text={plain(msg)}"])
     sys.exit(1)
 
 
@@ -257,10 +267,16 @@ def remove_jedi_academy():
 
 # ------------------------------------------------------------ Jedi Academy mods (ModDB installers and archives)
 
-JKA_WINE = os.path.join(GAMES, "jka-wine")          # Windows set-up for mods that bring their own Windows engine
+JKA_WINE = os.path.join(GAMES, "jka-wine")          # for installers that have to run, because they can't be unpacked
 JKA_MOD_STATE = os.path.join(GAMES, "jka-mods.json")
 JUNK_NAMES = {"$pluginsdir", "$temp", "$_outdir", "[nsis].nsi", "uninstall.exe", "uninst.exe", "unins000.exe",
               "unins000.dat", "$r0", "$0"}
+ARCHIVES = (".zip", ".7z", ".rar", ".exe")
+# Programs that come with the game or with plain OpenJK, and .exe files that aren't what starts a mod
+GAME_EXES = re.compile(r"(jasp|jamp|jampded|openjk(_sp)?|openjkded)(\.x86(_64)?)?\.exe$", re.I)
+OTHER_EXES = re.compile(r"unins|setup|install|config|settings|crash|updat|server|ded\b|redist|dxweb", re.I)
+# The game's own files that mods bring newer copies of. Without them the game itself doesn't start.
+GAME_FILES = re.compile(r"(eaxman|openal32|ifc22|jagamex86|sdl2)\.dll$|(jasp|jamp)\.exe$|base/assets\d\.pk3$", re.I)
 
 
 def tool(*names):
@@ -270,21 +286,75 @@ def tool(*names):
     return None
 
 
-def unpack(path, dest):
+class Progress:
+    """How far a long job is, in a window with a Cancel button; without a desktop, just lines of text."""
+
+    def __init__(self, title, text):
+        self.last = text
+        say(text)
+        self.p = subprocess.Popen(["zenity", "--progress", f"--title={title}", f"--text={plain(text)}", "--percentage=0",
+                                   "--width=460"], stdin=subprocess.PIPE, text=True,
+                                  stderr=subprocess.DEVNULL) if GUI else None
+
+    def show(self, percent, text):
+        """Returns False once the person has pressed Cancel."""
+        if text != self.last:
+            say(text)
+        if self.p and (percent, text) != self.last:
+            try:
+                self.p.stdin.write(f"# {text}\n{min(percent, 99)}\n")   # at 100 the button would say OK
+                self.p.stdin.flush()
+            except OSError:
+                return False
+        self.last = (percent, text)
+        return self.p is None or self.p.poll() is None
+
+    def close(self):
+        if self.p:
+            self.p.terminate()
+            self.p.wait()
+
+
+class Cancelled(Exception):
+    pass
+
+
+def run_unpacker(cmd, progress):
+    """Run it to the end. progress(percent) is called as it goes, where the program says how far it is (7z does)."""
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    percent = 0
+    try:
+        while True:
+            ready = select.select([p.stdout], [], [], 0.5)[0]
+            chunk = os.read(p.stdout.fileno(), 1 << 16) if ready else None
+            if chunk == b"":
+                break
+            for m in re.finditer(rb"(\d{1,3})%", chunk or b""):
+                percent = int(m[1])
+            if not progress(percent):
+                raise Cancelled
+        return p.wait()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def unpack(path, dest, progress=lambda percent: True):
     """Unpack an archive or a Windows installer without running it. True if anything came out."""
-    os.makedirs(dest, exist_ok=True)
     low = path.lower()
     tries = []
+    seven = ["7z", "x", "-y", "-bsp1", f"-o{dest}", path]
     if low.endswith(".exe"):
         if tool("innoextract"):
             tries.append(["innoextract", "--silent", "--extract", "--output-dir", dest, path])  # Inno Setup
         if tool("7z"):
-            tries.append(["7z", "x", "-y", f"-o{dest}", path])                                  # NSIS, 7-Zip SFX
+            tries.append(seven)                                                                 # NSIS, 7-Zip SFX
         if tool("unar"):
             tries.append(["unar", "-q", "-f", "-o", dest, path])                                # RAR/ZIP SFX
     else:
         if tool("7z"):
-            tries.append(["7z", "x", "-y", f"-o{dest}", path])
+            tries.append(seven)
         if tool("unar"):
             tries.append(["unar", "-q", "-f", "-o", dest, path])
         if low.endswith(".zip") and tool("unzip"):
@@ -292,11 +362,35 @@ def unpack(path, dest):
     for cmd in tries:
         shutil.rmtree(dest, ignore_errors=True)
         os.makedirs(dest)
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        done = run_unpacker(cmd, progress) == 0
         files = [f for _r, _d, fs in os.walk(dest) for f in fs]
-        if r.returncode == 0 and any(f.lower().endswith((".pk3", ".bat", ".exe", ".dll", ".cfg")) for f in files):
+        if done and any(f.lower().endswith((".pk3", ".bat", ".exe", ".dll", ".cfg")) for f in files):
             return True
     return False
+
+
+def listing(path):
+    """{name: size} of what's in an archive, without unpacking it. Empty if that can't be told."""
+    try:
+        if path.lower().endswith(".zip"):
+            with zipfile.ZipFile(path) as z:
+                return {i.filename.replace("\\", "/"): i.file_size for i in z.infolist() if not i.is_dir()}
+        r = subprocess.run(["7z", "l", "-ba", "-slt", path], capture_output=True, text=True, errors="replace",
+                           stdin=subprocess.DEVNULL, timeout=60)
+    except (OSError, ValueError, zipfile.BadZipFile, subprocess.TimeoutExpired):
+        return {}
+    out, name, size = {}, "", 0
+    for line in (r.stdout + "\nPath = \n").splitlines():
+        key, _, val = line.partition(" = ")
+        if key == "Path":
+            if name:
+                out[name] = size
+            name, size = val.replace("\\", "/"), 0
+        elif key == "Size" and val.isdigit():
+            size = int(val)
+        elif key == "Attributes" and val.startswith("D"):
+            name = ""
+    return out if r.returncode == 0 else {}
 
 
 def mod_root(staging):
@@ -329,24 +423,95 @@ def mod_root(staging):
     return staging
 
 
-def merge_tree(src, dst, record):
-    """Copy src into dst (the game's GameData), never replacing the original game's files."""
-    for cur, dirs, files in os.walk(src):
-        rel = os.path.relpath(cur, src)
-        out = os.path.normpath(os.path.join(dst, rel))
-        os.makedirs(out, exist_ok=True)
-        for f in files:
-            target = os.path.join(out, f)
-            if re.match(r"assets\d\.pk3$", f, re.I) and os.path.exists(target):
+def spelled(folder, name):
+    """name the way it's spelled in that folder already: MD and md are the same folder on Windows, but not here."""
+    if not os.path.lexists(os.path.join(folder, name)):
+        with contextlib.suppress(OSError):
+            return next((n for n in os.listdir(folder) if n.lower() == name.lower()), name)
+    return name
+
+
+def merge_tree(src, dst, record, originals=None, rel="", replace=True):
+    """Move what's in src into dst, the game's GameData. record: gets the names of the files. originals: a folder for
+    the game's own files that the mod replaces, so that removing the mod can put them back."""
+    os.makedirs(dst, exist_ok=True)
+    for name in sorted(os.listdir(src)):
+        a, n = os.path.join(src, name), spelled(dst, name)
+        b, r = os.path.join(dst, n), os.path.join(rel, n)
+        if os.path.islink(a) or os.path.isdir(a) != os.path.isdir(b) and os.path.lexists(b):
+            continue   # no mod has those
+        if os.path.isdir(a):
+            merge_tree(a, b, record, originals, r, replace)
+            continue
+        if os.path.exists(b):
+            if not replace or re.fullmatch(r"assets\d\.pk3", n, re.I):
                 continue
-            shutil.copy2(os.path.join(cur, f), target)
-            record.append(os.path.relpath(target, dst))
+            keep = os.path.join(originals, r) if originals and GAME_FILES.search(r) else None
+            if keep and not os.path.exists(keep):
+                os.makedirs(os.path.dirname(keep), exist_ok=True)
+                os.replace(b, keep)
+        shutil.move(a, b)
+        record.append(r)
+
+
+def lift_nested(gamedata):
+    """Mods come with a GameData folder of their own, so unpacking one by hand in the game's GameData puts its files one
+    folder too deep, where the game doesn't look. Move them up; nothing is replaced."""
+    inner, moved = os.path.join(gamedata, "GameData"), []
+    if os.path.isdir(inner):
+        merge_tree(inner, gamedata, moved, replace=False)
+        for cur, _dirs, _files in os.walk(inner, topdown=False):
+            with contextlib.suppress(OSError):
+                os.rmdir(cur)   # only the empty ones
+    if moved:
+        say(f"Moved {len(moved)} files from {inner} to where the game looks for them.")
+    return moved
+
+
+PART = re.compile(r"(.*?)(?<![a-z])part[ _.-]*(\d+)(.*)", re.I | re.S)
+
+
+def mod_parts(path):
+    """The downloads that belong together, when a mod comes in parts: {1: file, 2: file}. {} if it doesn't."""
+    folder, base = os.path.split(path)
+    if m := re.match(r"(.*\.part)0*\d+\.rar$", base, re.I):   # one big .rar in pieces: unpacking the first does it all
+        first = [f for f in os.listdir(folder) if re.fullmatch(re.escape(m[1]) + r"0*1\.rar", f, re.I)]
+        return {0: os.path.join(folder, first[0])} if first else {}
+
+    def split(name):
+        stem, ext = os.path.splitext(name)
+        m = PART.fullmatch(stem) if ext.lower() in ARCHIVES else None
+        return (re.sub(r"[ _.-]+", " ", m[1]).strip().lower(), int(m[2])) if m else (None, 0)
+
+    mod, _n = split(base)
+    if mod is None:
+        return {}
+    parts = {}
+    for f in sorted(os.listdir(folder), key=lambda f: os.path.getmtime(os.path.join(folder, f))
+                    if os.path.exists(os.path.join(folder, f)) else 0):   # the newest download of each part
+        same, n = split(f)
+        if same == mod and os.path.isfile(os.path.join(folder, f)):
+            parts[n] = os.path.join(folder, f)
+    parts[split(base)[1]] = path
+    return dict(sorted(parts.items()))
+
+
+def pretty(name):
+    """'Movie_Duels_-_Update_8_Part_1.2.zip' -> 'Movie Duels – Update 8'"""
+    name = re.sub(r"\.(bat|exe|pk3|zip|7z|rar)$", "", name, flags=re.I)
+    if (m := PART.fullmatch(name)) and m[1].strip(" _.-"):
+        name = m[1]
+    name = re.sub(r"[_]+", " ", name)
+    name = re.sub(r"(?i)[ _-]*\b(setup|installer|install|full|all in one)\b", "", name)
+    name = re.sub(r"(?<=[a-z])\.\d+$", "", name).strip(" -.").replace(" - ", " – ")   # ModDB's own numbering
+    return re.sub(r"\s+", " ", name).strip() or "Jedi Academy mod"
 
 
 def bat_launch(gamedata, bat):
     """(exe, args) from a mod's Windows launcher .bat, e.g. 'openjk_sp.x86.exe +set fs_game MovieDuels'."""
     try:
-        text = open(os.path.join(gamedata, bat), errors="replace").read()
+        with open(os.path.join(gamedata, bat), errors="replace") as f:
+            text = f.read()
     except OSError:
         return None
     for line in text.splitlines():
@@ -359,10 +524,14 @@ def bat_launch(gamedata, bat):
     return None
 
 
-def pretty(name):
-    name = re.sub(r"\.(bat|exe|pk3|zip|7z|rar)$", "", name, flags=re.I)
-    name = re.sub(r"[_]+", " ", name).replace(" - ", " – ")
-    return re.sub(r"\s+", " ", name).strip() or "Jedi Academy mod"
+def mod_program(names):
+    """What starts a mod that brings its own engine, from the names of files in GameData. None if there's nothing."""
+    exes = [n for n in names if "/" not in n and n.lower().endswith(".exe") and not GAME_EXES.fullmatch(n)
+            and not OTHER_EXES.search(n)]
+
+    def unusual(n):   # a launcher in front of the engine, or the engine with different graphics or for multiplayer
+        return (len(re.findall(r"launcher|glsl|rend2|vulkan|safe|debug|(?<![a-z])mp(?![a-z])", n, re.I)), len(n), n)
+    return min(exes, key=unusual) if exes else None
 
 
 def jka_wine_env():
@@ -397,7 +566,154 @@ def snapshot(folder):
     return out
 
 
+def jka_mods():
+    try:
+        with open(JKA_MOD_STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_jka_mods(state):
+    os.makedirs(GAMES, exist_ok=True)
+    with open(JKA_MOD_STATE + ".new", "w") as f:
+        json.dump(state, f, indent=1)
+    os.replace(JKA_MOD_STATE + ".new", JKA_MOD_STATE)
+
+
+def question(title, text, yes, no):
+    """True for yes. Without a desktop to ask on, it's no."""
+    if not GUI:
+        say(text)
+        return False
+    return subprocess.run(["zenity", "--question", "--width=460", f"--title={title}", f"--text={plain(text)}",
+                           f"--ok-label={yes}", f"--cancel-label={no}"]).returncode == 0
+
+
+def everything_there(gamedata, archives):
+    """The files of these downloads, if all of them are in the game already; None if not (or if that can't be told)."""
+    names = []
+    for a in archives:
+        found = {re.split(r"(?i)(?:^|/)gamedata/", n, maxsplit=1)[-1]: size for n, size in listing(a).items()
+                 if re.search(r"(?i)(^|/)gamedata/", n)}
+        if not found:
+            return None
+        for n, size in found.items():
+            p = os.path.join(gamedata, n)
+            if not (os.path.isfile(p) and os.path.getsize(p) == size):
+                return None
+        names += found
+    return names
+
+
+def unpack_into_game(archives, gamedata, name, record):
+    """Unpack the downloads next to the game, then move the files in: that's quick, needs no extra space, and the game
+    isn't touched before everything has come out. False if one can't be unpacked."""
+    game = os.path.dirname(gamedata)
+    for old in glob.glob(os.path.join(glob.escape(game), ".stoa-unpack-*")):
+        if time.time() - os.path.getmtime(old) > 86400:   # left behind when the PC was switched off
+            shutil.rmtree(old, ignore_errors=True)
+    need, free = sum(sum(listing(a).values()) for a in archives), shutil.disk_usage(game).free
+    if need + (200 << 20) > free:
+        fail(f"{name} needs {need / 1e9:.1f} GB, but the drive that Jedi Academy is on has only {free / 1e9:.1f} GB "
+             "free. Make some room there, then try again.")
+    try:
+        tmp = tempfile.TemporaryDirectory(prefix=".stoa-unpack-", dir=game)
+    except OSError as e:
+        fail(f"Stoa can't write to the game's folder, {game}.\n{e.strerror}. If it's on a Windows drive, that drive may "
+             "be open read-only: shut Windows down fully (Restart, not Shut down), then try again.")
+    with tmp:
+        window = Progress("Installing a Jedi Academy mod", f"Unpacking {name}...")
+        try:
+            for i, a in enumerate(archives):
+                text = f"Unpacking {name}{f', part {i + 1} of {len(archives)}' if len(archives) > 1 else ''}..."
+                if not unpack(a, os.path.join(tmp.name, str(i)),
+                              lambda pc, i=i, text=text: window.show((100 * i + pc) // len(archives), text)):
+                    return False
+            roots = [mod_root(os.path.join(tmp.name, str(i))) for i in range(len(archives))]
+        except Cancelled:
+            sys.exit(1)
+        finally:
+            window.close()
+        new = [os.path.relpath(os.path.join(c, f), r) for r in roots for c, _d, fs in os.walk(r) for f in fs]
+        clean_start(gamedata, name, new)
+        for a, root in zip(archives, roots):
+            sub = ""
+            if glob.glob(os.path.join(glob.escape(root), "*.pk3")) and os.path.basename(root) in ("0", "app") and \
+                    not os.path.isdir(os.path.join(root, "base")):
+                # loose .pk3 files: a mod folder named after the download
+                sub = re.sub(r"[^A-Za-z0-9_-]+", "", pretty(os.path.basename(a)).title()) or "Mod"
+            merge_tree(root, os.path.join(gamedata, sub), record, os.path.join(game, ".stoa-originals"), sub)
+    return True
+
+
+def clean_start(gamedata, name, new):
+    """A mod that brings its own engine doesn't work with files from another version. If there are any, offer to put
+    them in the Bin. Settings and saved games stay."""
+    if not mod_program(new):
+        return   # an add-on for a mod that's there already
+    now, old = {n.lower() for n in new}, []
+    for d in sorted({n.split("/")[0] for n in new if "/" in n and not n.lower().startswith("base/")}):
+        folder = os.path.join(gamedata, spelled(gamedata, d))
+        if os.path.isdir(folder):
+            old += [os.path.join(folder, f) for f in sorted(os.listdir(folder))
+                    if f.lower().endswith((".pk3", ".dll")) and f"{d}/{f}".lower() not in now]
+    if old and question("Installing a Jedi Academy mod",
+                        f"This mod's folder already has {len(old)} file{'s' * (len(old) > 1)} that {name} doesn't "
+                        "come with: from another version of it, or from add-ons. Mixing versions can stop a mod from "
+                        "working.\n\nMove what isn't part of this version to the Bin? Your settings and saved games "
+                        "stay.", "Move to the Bin", "Keep"):
+        if subprocess.run(["gio", "trash", *old], capture_output=True).returncode:
+            for f in old:   # a drive without a Bin: the game only loads .pk3 files
+                if os.path.exists(f):
+                    os.replace(f, f + ".old")
+
+
+def start_with(gamedata, new, mod_dirs):
+    """How to start a mod: (program in GameData, its arguments), or (None, mod folder) for Stoa's own OpenJK."""
+    bats = [n for n in new if n.lower().endswith(".bat") and "/" not in n]
+    launch = next((b for b in (bat_launch(gamedata, n) for n in bats) if b), None)
+    folder = mod_dirs[0] if mod_dirs else None
+    if launch:
+        m = re.search(r'fs_game\s+"?([^"\s]+)"?', launch[1])
+        folder = m.group(1) if m else folder
+    dlls = [n.split("/")[1].lower() for n in new if n.lower().endswith(".dll") and folder
+            and n.count("/") == 1 and n.split("/")[0].lower() == folder.lower()]   # its own, not those of a mod it adds to
+    if launch and (dlls or not re.match("openjk", launch[0], re.I)):
+        return launch
+    if not launch and (exe := mod_program(new)):   # its own engine knows its own folder
+        return exe, ""
+    if not launch and dlls:   # game code for Windows, for the game's own engine
+        exe = "jamp.exe" if any(re.match("jampgame|cgame|ui", f) for f in dlls) else "jasp.exe"
+        if os.path.exists(os.path.join(gamedata, exe)):
+            return exe, f"+set fs_game {folder}"
+    return None, folder
+
+
+def add_mod_to_menu(exe, args, name):
+    """Put a mod's own engine in the Stoa menu and on the Desktop, run with Proton like other Windows games. Returns
+    fpkg's id for it."""
+    r = subprocess.run(["fpkg", "install", "-y", "--in-place", "--proton", "--desktop", f"--name={name}",
+                        *([f"--with-args={args}"] if args else []), exe],
+                       env={**os.environ, "STOA_PROGRESS": "1"}, capture_output=True, text=True)
+    m = re.search(r"^@result (.*)$", r.stdout, re.M)
+    if r.returncode or not m:
+        fail(f"{name} is in the game's folder, but it couldn't be added to the Stoa menu.\n"
+             f"{(r.stderr or r.stdout).strip()[-300:]}")
+    return json.loads(m[1])["id"]
+
+
+def forget_entry(fid, mod, but=None):
+    """Take a mod out of the Stoa menu. but: the fpkg program that is still in use."""
+    p = os.path.join(APPS, f"{fid}.desktop")
+    if os.path.exists(p):
+        os.remove(p)
+    if mod.get("app") and mod["app"] != but:
+        subprocess.run(["fpkg", "remove", mod["app"]], capture_output=True)
+
+
 def setup_jka_mod(path=None):
+    title = "Jedi Academy mod"
     if not path:
         if not GUI:
             fail("Name the mod file: stoa-game-setup jka-mod ~/Downloads/<mod>.exe")
@@ -408,130 +724,141 @@ def setup_jka_mod(path=None):
         path = r.stdout.strip()
         if not path:
             return
-    path = os.path.abspath(path)
+    path = os.path.realpath(path)
     if not os.path.isfile(path):
         fail(f"{path} doesn't exist.")
+
+    parts = mod_parts(path)
+    archives = list(parts.values()) or [path]
+    if missing := [n for n in range(1, max(parts, default=0) + 1) if n not in parts] or \
+            ([2] if list(parts) == [1] else []):
+        which = " and ".join(map(str, missing))
+        if not question(title, f"{pretty(os.path.basename(path))} comes in parts, and part {which} isn't in "
+                               f"{os.path.dirname(path)}. The mod doesn't work without all of them.\n\n"
+                               "Download the rest to the same folder, then choose the mod again: Stoa installs all "
+                               "parts together.", "Install only what's here", "Stop"):
+            return
     if shutil.which("stoa-protect"):  # scanned like every other download
-        say(f"Checking {os.path.basename(path)} for viruses...")
-        r = subprocess.run(["stoa-protect", "check", path], capture_output=True, text=True)
-        if r.returncode == 1:
-            fail(f"Stoa Protect found a virus in {os.path.basename(path)} and quarantined it, so it wasn't installed.")
+        for a in archives:
+            say(f"Checking {os.path.basename(a)} for viruses...")
+            r = subprocess.run(["stoa-protect", "check", a], capture_output=True, text=True)
+            if r.returncode == 1:
+                fail(f"Stoa Protect found a virus in {os.path.basename(a)} and quarantined it, so it wasn't installed.")
+
+    if path.lower().endswith(".exe") and os.path.exists(os.path.join(os.path.dirname(path), "base", "assets0.pk3")):
+        # A mod's program that's in the game's folder already, not something to install
+        name = pretty(os.path.basename(path))
+        add_mod_to_menu(path, "", name)
+        info(f"{name} is in the game's folder already. You'll now find it in the Stoa menu and on the Desktop.", title)
+        return
 
     if path.lower().endswith(".pk3"):  # a simple mod: drop it in the mods folder
         os.makedirs(JKA_MODS, exist_ok=True)
         shutil.copy2(path, JKA_MODS)
-        info(f"Added {os.path.basename(path)}. Start Jedi Academy to use it.", "Jedi Academy mod")
+        info(f"Added {os.path.basename(path)}. Start Jedi Academy to use it.", title)
         return
 
     base = find_jka_base() or ask_for_jka_base()
     if not base:
         fail("Jedi Academy's game files weren't found. Install Jedi Academy in Steam first.")
-    gamedata = os.path.dirname(base)
+    gamedata, name = os.path.dirname(base), pretty(os.path.basename(path))
     say(f"Jedi Academy is in {gamedata}")
-    before = snapshot(gamedata)
-    record = []
-    with tempfile.TemporaryDirectory(dir=os.path.join(HOME, ".cache")) as td:
-        staging = os.path.join(td, "mod")
-        say(f"Unpacking {os.path.basename(path)}...")
-        if unpack(path, staging):
-            root = mod_root(staging)
-            if glob.glob(os.path.join(root, "*.pk3")) and not os.path.isdir(os.path.join(root, "base")) \
-                    and os.path.basename(root) in ("mod", "app"):
-                # loose .pk3 files: a mod folder named after the download
-                target = re.sub(r"[^A-Za-z0-9_-]+", "", pretty(os.path.basename(path)).title()) or "Mod"
-                merge_tree(root, os.path.join(gamedata, target), record)
-                record = [os.path.join(target, r) for r in record]
-            else:
-                merge_tree(root, gamedata, record)
-        elif path.lower().endswith(".exe"):
-            # An installer Stoa can't unpack: run it, pointed at the game.
-            env = jka_wine_env()
-            win = register_jka_path(env, gamedata)
-            info("The mod's installer opens next.\n\nIf it asks where Jedi Academy is installed, choose:\n\n"
-                 f"    {win}\\GameData\n\n(it's under drive Z: in the folder list).", "Installing the mod")
-            subprocess.run(["wine", path], env=env)
-            subprocess.run(["wineserver", "-w"], env=env)
-        else:
-            fail(f"{os.path.basename(path)} couldn't be unpacked. It may be damaged - try downloading it again.")
-    after = snapshot(gamedata)
-    changed = sorted(p for p in after if p not in before or after[p] != before[p])
-    if not changed:
+    lift_nested(gamedata)
+    before, record = snapshot(gamedata), []
+    if there := everything_there(gamedata, archives):
+        say("All of its files are in the game already.")
+        record = there
+    elif not unpack_into_game(archives, gamedata, name, record):
+        if not path.lower().endswith(".exe"):
+            fail(f"{name} couldn't be unpacked. One of its files may be damaged: try downloading it again.")
+        # An installer Stoa can't unpack: run it, pointed at the game.
+        env = jka_wine_env()
+        win = register_jka_path(env, gamedata)
+        info("The mod's installer opens next.\n\nIf it asks where Jedi Academy is installed, choose:\n\n"
+             f"    {win}\\GameData\n\n(it's under drive Z: in the folder list).", "Installing the mod")
+        subprocess.run(["wine", path], env=env)
+        subprocess.run(["wineserver", "-w"], env=env)
+        lift_nested(gamedata)
+        after = snapshot(gamedata)
+        record = [p for p in after if p not in before or after[p] != before[p]]
+    new = sorted(set(record))
+    if not new:
         fail("The mod didn't add anything to Jedi Academy. If its installer asked for a folder, run this again and "
              "choose the GameData folder it shows you.")
 
-    # How to start it: the mod's own launcher (.bat), else OpenJK with the mod folder.
-    top = sorted({c.split(os.sep)[0] for c in changed})
-    mod_dirs = [d for d in top if os.path.isdir(os.path.join(gamedata, d)) and d.lower() != "base"]
-    bats = [c for c in changed if c.lower().endswith(".bat") and os.sep not in c]
-    launch = next((bat_launch(gamedata, b) + (b,) for b in bats if bat_launch(gamedata, b)), None)
-    fs_game = None
-    if launch:
-        m = re.search(r'fs_game\s+"?([^"\s]+)"?', launch[1])
-        fs_game = m.group(1) if m else None
-    fs_game = fs_game or (mod_dirs[0] if mod_dirs else None)
-    mod_dir = os.path.join(gamedata, fs_game) if fs_game else None
-    windows_code = bool(mod_dir) and bool(glob.glob(os.path.join(mod_dir, "*.dll"))) and \
-        not glob.glob(os.path.join(mod_dir, "*.so"))
-    name = pretty(launch[2]) if launch else re.sub(r"(?i)[ _-]*(setup|installer|install|full|all in one)\b", "",
-                                                    pretty(os.path.basename(path))).strip() or pretty(fs_game or "")
-    fid = "stoa-jka-mod-" + re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    state = jka_mods()
+    mod_dirs = [d for d in sorted({n.split("/")[0] for n in new if "/" in n}) if d.lower() != "base"]
+    program, args = start_with(gamedata, new, mod_dirs)
+    if not program and args and (set(n for n in before if n.startswith(args + "/")) - set(new)):
+        # Nothing but files for a mod that's here already: an add-on. The mod itself starts as before.
+        owner = next((m["name"] for m in state.values() if m.get("gamedata") == gamedata
+                      and any(f.startswith(args + "/") for f in m["files"])), None)
+        if owner or mod_program([n for n in before if "/" not in n]):
+            info(f"{name} was added to {owner or 'the mod that is already here'}. Start that as usual.", title)
+            return
+    if not program and not args:
+        info(f"The mod was added to Jedi Academy's base folder ({len(new)} files). Start Jedi Academy to use it.", title)
+        return
 
-    if launch and (windows_code or not re.match(r"openjk", launch[0], re.I)):
+    # This mod's earlier entries, say of an older version: this one takes their place
+    earlier = [state.pop(f) | {"id": f} for f in list(state) if state[f].get("gamedata") == gamedata
+               and {n.split("/")[0] for n in state[f]["files"] if "/" in n} & set(mod_dirs)]
+    for m in earlier:
+        new = sorted({*new, *(n for n in m["files"] if os.path.exists(os.path.join(gamedata, n)))})
+    fid = "stoa-jka-mod-" + re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    entry = {"name": name, "gamedata": gamedata, "files": new, "source": ", ".join(map(os.path.basename, archives))}
+    if program:
         # The mod brings its own Windows engine or game code: run it exactly as on Windows.
-        jka_wine_env()
-        exe = os.path.join(gamedata, launch[0])
-        how = "its own engine (Windows version, through Stoa's Windows support)"
-        exec_ = (f'env WINEPREFIX="{JKA_WINE}" WINEDEBUG=-all wine "{exe}" {launch[1]}').strip()
-    elif fs_game:
+        entry["app"] = add_mod_to_menu(os.path.join(gamedata, program), args, name)
+        start = ["fpkg", "run", "--bottle", entry["app"], os.path.join(gamedata, program), *shlex.split(args)]
+    else:
         if not os.path.exists(os.path.join(OPENJK_DIR, "openjk_sp.x86_64")):
             say("Setting up OpenJK first...")
             setup_jedi_academy()
-        link = os.path.join(OPENJK_DIR, fs_game)
+        link = os.path.join(OPENJK_DIR, args)
         if not os.path.exists(link):
-            os.symlink(mod_dir, link)
-        sp = not re.search(r"openjk\.|jamp", launch[0], re.I) if launch else True
-        exe = os.path.join(OPENJK_DIR, "openjk_sp.x86_64" if sp else "openjk.x86_64")
-        how = "OpenJK (native)"
-        exec_ = f'"{exe}" +set fs_game {fs_game}'
-    else:
-        info(f"The mod was added to Jedi Academy's base folder ({len(changed)} files). Start Jedi Academy to use "
-             "it.", "Jedi Academy mod")
-        return
-    desktop(fid, name, exec_, "applications-games", f"Jedi Academy mod - runs on {how}",
-            workdir=os.path.dirname(exe))
+            if os.path.islink(link):
+                os.remove(link)
+            os.symlink(os.path.join(gamedata, args), link)
+        multi = any(re.search(r"openjk\.|jamp", bat_launch(gamedata, n)[0], re.I) for n in new
+                    if n.lower().endswith(".bat") and "/" not in n and bat_launch(gamedata, n))
+        start = [os.path.join(OPENJK_DIR, "openjk.x86_64" if multi else "openjk_sp.x86_64"), "+set", "fs_game", args]
+        desktop(fid, name, f'"{start[0]}" +set fs_game {args}', "applications-games",
+                "Jedi Academy mod - runs on OpenJK", workdir=OPENJK_DIR)
+    for m in earlier:
+        if m["id"] != fid or program:
+            forget_entry(m["id"], m, but=entry.get("app"))
     refresh_menu()
-    state = {}
-    try:
-        state = json.load(open(JKA_MOD_STATE))
-    except (OSError, ValueError):
-        pass
-    state[fid] = {"name": name, "gamedata": gamedata, "files": changed, "source": os.path.basename(path)}
-    os.makedirs(GAMES, exist_ok=True)
-    json.dump(state, open(JKA_MOD_STATE, "w"), indent=1)
-    info(f"{name} is installed.\n\nStart it from the Stoa menu: '{name}'.\nIt runs on {how}.\n\n"
-         f"To remove it: stoa-game-setup remove jka-mod", "Jedi Academy mod")
+    state[fid] = entry
+    save_jka_mods(state)
+    say(f"{name} is installed: {len(new)} files. To remove it: stoa-game-setup remove jka-mod")
+    where = "in the Stoa menu and on the Desktop" if program else "in the Stoa menu"
+    if question(title, f"{name} is installed. You'll find it {where}.", "Play now", "Close"):
+        os.chdir(os.path.dirname(start[0]) if os.path.isabs(start[0]) else HOME)
+        os.execvp(start[0], start)
 
 
 def remove_jka_mods():
-    try:
-        state = json.load(open(JKA_MOD_STATE))
-    except (OSError, ValueError):
+    state = jka_mods()
+    if not state:
         say("No Jedi Academy mods were installed by Stoa.")
         return
-    for fid, m in state.items():
+    for fid in list(state):
+        m = state.pop(fid)
+        forget_entry(fid, m)
+        originals = os.path.join(os.path.dirname(m["gamedata"]), ".stoa-originals")
         for rel in m["files"]:
-            p = os.path.join(m["gamedata"], rel)
-            if os.path.isfile(p) and not re.match(r"assets\d\.pk3$", os.path.basename(p), re.I):
+            p, was = os.path.join(m["gamedata"], rel), os.path.join(originals, rel)
+            if os.path.exists(was):
+                os.replace(was, p)   # the game's own file, as it was before the mod
+            elif os.path.isfile(p) and not GAME_FILES.search(rel):
                 os.remove(p)
         for rel in sorted({os.path.dirname(r) for r in m["files"]}, key=len, reverse=True):
             d = os.path.join(m["gamedata"], rel)
             if rel and os.path.isdir(d) and not os.listdir(d):
                 os.rmdir(d)
-        p = os.path.join(APPS, f"{fid}.desktop")
-        if os.path.exists(p):
-            os.remove(p)
         say(f"Removed {m['name']}.")
-    os.remove(JKA_MOD_STATE)
+    save_jka_mods(state)
     for link in glob.glob(os.path.join(OPENJK_DIR, "*")):
         if os.path.islink(link) and not os.path.exists(link):
             os.remove(link)  # OpenJK's link to a removed mod folder
