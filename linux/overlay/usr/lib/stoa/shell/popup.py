@@ -6,7 +6,7 @@ import cairo
 import gi
 
 gi.require_version("GtkLayerShell", "0.1")
-from gi.repository import Gdk, Gtk, GtkLayerShell  # noqa: E402
+from gi.repository import Gdk, GLib, Gtk, GtkLayerShell  # noqa: E402
 
 import theme  # noqa: E402
 
@@ -28,6 +28,46 @@ def to_layer(win, layer):
     surface = gdk.gdk_wayland_window_get_wl_surface(ctypes.c_void_p(hash(win.get_window())))
     if surface:
         wayland.wl_proxy_marshal(ctypes.c_void_p(surface), ctypes.c_uint32(6))  # wl_surface.commit
+
+
+class LayerWindow(Gtk.Window):
+    """A layer window that takes the keyboard. Asked to hide before its first frame is on the screen, it hides right after.
+
+    The standard graphics engine gives such a window the keyboard as soon as it's announced, but only takes it back from one
+    that was on the screen. Hidden any sooner (two quick presses of the Windows key), it left every window without keyboard."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.drawn = self.closing = False
+        self.connect_after("draw", self._draw_done)
+
+    def _draw_done(self, *_):
+        if not self.drawn:
+            GLib.idle_add(self._first_frame)  # by then the frame has been handed over
+        return False
+
+    def _first_frame(self):
+        self.drawn = self.get_visible()
+        if self.closing:
+            self.hide()
+        return False
+
+    def is_open(self):
+        return self.get_visible() and not self.closing
+
+    def show(self):
+        self.closing = False
+        super().show()
+
+    def show_all(self):
+        self.closing = False
+        super().show_all()
+
+    def hide(self):
+        self.closing = self.get_visible() and not self.drawn
+        if not self.closing:
+            self.drawn = False
+            super().hide()
 
 
 class Catcher(Gtk.Window):
@@ -86,7 +126,7 @@ class Catcher(Gtk.Window):
         to_layer(self, GtkLayerShell.Layer.BACKGROUND)
 
 
-class Popup(Gtk.Window):
+class Popup(LayerWindow):
     current = None
     bar = None  # the taskbar, which comes along when a popup opens over a game
 
@@ -129,7 +169,7 @@ class Popup(Gtk.Window):
         self.present()
 
     def toggle(self):
-        if self.get_visible():
+        if self.is_open():
             self.close_popup()
         else:
             self.open_popup()

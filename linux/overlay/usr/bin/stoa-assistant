@@ -19,7 +19,7 @@ gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell, Pango  # noqa: E402
 
 import theme  # noqa: E402
-from popup import to_layer  # noqa: E402
+from popup import LayerWindow, to_layer  # noqa: E402
 
 EXTRA_CSS = b"""
 .ai-panel { background-color: rgba(19, 25, 42, 0.985); border-radius: 18px; border: 1px solid rgba(255,255,255,0.08); }
@@ -88,7 +88,7 @@ def ui_call(fn):
     return wrap
 
 
-class Panel(Gtk.Window):
+class Panel(LayerWindow):
     def __init__(self, app):
         super().__init__(application=app)
         self.set_title("Stoa AI")
@@ -119,7 +119,7 @@ class Panel(Gtk.Window):
         root.pack_start(self.stack, True, True, 0)
         self.stack.add_named(self._setup_page(), "setup")
         self.stack.add_named(self._chat_page(), "chat")
-        self.show_all()
+        root.show_all()  # not the panel itself: at sign-in it only gets ready
         self._enter()
 
     # ---------------------------------------------------------------- layout
@@ -412,7 +412,7 @@ class Panel(Gtk.Window):
             self.entry.grab_focus()
         else:
             self.stack.set_visible_child_name("setup")
-            self.key_entry.grab_focus()
+            (self.key_entry if self.key_entry.get_visible() else self.provider_combo).grab_focus()
         self._update_subtitle()
 
     def _update_subtitle(self):
@@ -719,25 +719,20 @@ class Assistant(Gtk.Application):
                     "\n\nWork out what caused it, explain it simply, and fix it if you can.")
         if args[:1] == ["--preload"]:
             # Started quietly at sign-in so the taskbar button opens Stoa AI instantly.
-            if self.panel is None:
-                self.activate()
-                self.panel.hide()
+            self.load()
             return 0
         if text is None:
             self.activate()
             return 0
-        if self.panel is None:
-            self.activate()
-        self.panel.show()
-        self.panel._enter()
-        self.panel.present()
+        self.load()
+        self.open()
         if self.panel.agent.busy:
             self.panel.entry.set_text(text)
         else:
             GLib.idle_add(lambda: (self.panel._send(text=text, display=display), False)[1])
         return 0
 
-    def do_activate(self):
+    def load(self):
         if self.panel is None:
             theme.apply()
             prov = Gtk.CssProvider()
@@ -746,12 +741,18 @@ class Assistant(Gtk.Application):
                                                      Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 20)
             self.panel = Panel(self)
             self.hold()
-        elif self.panel.get_visible():
+
+    def open(self):
+        self.panel.show()
+        self.panel._enter()
+        self.panel.present()
+
+    def do_activate(self):
+        self.load()
+        if self.panel.is_open():
             self.panel.hide()
         else:
-            self.panel.show()
-            self.panel._enter()
-            self.panel.present()
+            self.open()
 
 
 if __name__ == "__main__":
