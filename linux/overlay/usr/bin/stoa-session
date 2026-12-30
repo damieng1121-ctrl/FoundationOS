@@ -106,8 +106,6 @@ if [ "$1" = "--x11" ] || { [ -n "$DISPLAY" ] && [ -z "$WAYLAND_DISPLAY" ]; }; th
   exit $rc
 fi
 
-# NVIDIA's driver: keep the hardware pointer - a software pointer makes the whole screen redraw on every mouse
-# movement (1000 times a second with a gaming mouse), which made menus judder on NVIDIA.
 nvidia="$(cat /sys/module/nvidia/version 2>/dev/null)"
 if [ -d /sys/module/nvidia_drm ]; then
   log "NVIDIA driver $nvidia (modeset=$(cat /sys/module/nvidia_drm/parameters/modeset 2>/dev/null))"
@@ -116,7 +114,7 @@ fi
 # Graphics settings for this PC, if any (Settings > Display > Graphics compatibility, or by hand), one per line:
 #   WLR_DRM_NO_ATOMIC=1        older display mode - fixes stutter on some NVIDIA cards
 #   WLR_RENDERER=vulkan        draw with Vulkan instead of OpenGL
-#   WLR_NO_HARDWARE_CURSORS=1  software pointer, if the pointer is invisible or glitches
+#   WLR_NO_HARDWARE_CURSORS=1  Stoa draws the pointer, if it's invisible or glitches (0: the graphics card always does)
 #   STOA_ENGINE=new            Stoa's newer graphics engine (Settings > Display > Graphics engine)
 for f in /etc/stoa/session.env "${XDG_CONFIG_HOME:-$HOME/.config}/stoa/session.env"; do
   [ -f "$f" ] || continue
@@ -125,6 +123,20 @@ for f in /etc/stoa/session.env "${XDG_CONFIG_HOME:-$HOME/.config}/stoa/session.e
       export "$k=$v"; log "setting from $f: $k=$v" ;; esac
   done < "$f"
 done
+
+# A screen on an NVIDIA card: Stoa draws the pointer itself, because the card can leave it invisible, with NVIDIA's own
+# driver as well as the basic one. (That costs little now the card draws the desktop: just the spot around the pointer.)
+nvidia_screen() {
+  for s in "${STOA_DRM:-/sys/class/drm}"/card*-*/status; do
+    [ "$(cat "$s" 2>/dev/null)" = connected ] && [ "$(cat "${s%/*}/device/device/vendor" 2>/dev/null)" = 0x10de ] &&
+      return 0
+  done
+  return 1
+}
+if [ -z "${WLR_NO_HARDWARE_CURSORS:-}" ] && nvidia_screen; then
+  export WLR_NO_HARDWARE_CURSORS=1
+  log "the screen is on an NVIDIA card: Stoa draws the pointer"
+fi
 
 # Remember when a real PC (not a VM) is drawing in software: Stoa Doctor explains and offers the driver fix.
 rm -f "$SLOW"
@@ -170,9 +182,10 @@ rate_failed() {
 }
 
 # Which settings to start with. What it was tried with is remembered too: a new kernel, graphics driver or Mesa
-# may fix (or break) things, so after one of those everything starts afresh.
+# may fix (or break) things, so after one of those everything starts afresh. (So does a higher number at the end, for
+# when Stoa itself fixes something. 2: the invisible pointer on NVIDIA cards.)
 mesa="$(dpkg-query -W -f '${Version}\n' libgl1-mesa-dri 2>/dev/null | head -n 1)"  # (two lines if Steam's 32-bit one is in)
-setup="$(uname -r)/nvidia-${nvidia:-none}/mesa-${mesa:-none}/1"
+setup="$(uname -r)/nvidia-${nvidia:-none}/mesa-${mesa:-none}/2"
 was='' tried_with=''
 [ -r "$SIGN_IN" ] && read -r was tried_with < "$SIGN_IN"
 [ "$tried_with" = "$setup" ] || was=''

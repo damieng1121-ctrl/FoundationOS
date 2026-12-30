@@ -185,10 +185,11 @@ GFX_MODES = [("auto", "Automatic (recommended)"),
              ("noatomic", "Smoother on some NVIDIA cards (older display mode)"),
              ("vulkan", "Draw with Vulkan"),
              ("noatomic+vulkan", "Both of the above"),
-             ("softcursor", "Software pointer (if the pointer is invisible or glitches)")]
+             ("softcursor", "Stoa draws the pointer (if it's invisible or glitches)"),
+             ("hardcursor", "The graphics card draws the pointer")]
 GFX_ENV = {"noatomic": {"WLR_DRM_NO_ATOMIC": "1"}, "vulkan": {"WLR_RENDERER": "vulkan"},
            "noatomic+vulkan": {"WLR_DRM_NO_ATOMIC": "1", "WLR_RENDERER": "vulkan"},
-           "softcursor": {"WLR_NO_HARDWARE_CURSORS": "1"}, "auto": {}}
+           "softcursor": {"WLR_NO_HARDWARE_CURSORS": "1"}, "hardcursor": {"WLR_NO_HARDWARE_CURSORS": "0"}, "auto": {}}
 
 
 def current_gfx_mode():
