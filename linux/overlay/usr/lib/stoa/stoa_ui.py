@@ -29,6 +29,7 @@ window.background { background-color: #121829; color: #e8ecf5; }
 .f-danger { background: #8c2f39; color: white; border: none; border-radius: 8px; padding: 6px 16px; }
 .f-ghost { background: #232c44; color: #e8ecf5; border: none; border-radius: 8px; padding: 6px 14px; }
 .f-ghost:hover { background: #2f3e60; }
+.f-primary:disabled, .f-green:disabled, .f-danger:disabled, .f-ghost:disabled { opacity: 0.45; }
 .f-card { background: #1a2238; border-radius: 12px; border: 1px solid #263150; padding: 14px; }
 .f-thumb { background: #1a2238; border: 2px solid transparent; border-radius: 10px; padding: 3px; }
 .f-thumb:hover { border-color: #3b4c78; }
