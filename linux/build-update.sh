@@ -71,7 +71,7 @@ find "$STAGE/usr/lib/stoa/vendor" -name "__pycache__" -prune -exec rm -rf {} +
 
 chmod 0755 "$STAGE"/usr/bin/fpkg "$STAGE"/usr/bin/stoa-* "$STAGE"/usr/lib/stoa/fpkg-helper \
   "$STAGE"/usr/lib/stoa/install-bootloader-pkg "$STAGE"/usr/lib/stoa/select-session \
-  "$STAGE"/usr/lib/stoa/app-names "$STAGE"/usr/lib/stoa/security-helper "$STAGE"/usr/lib/stoa/users-helper "$STAGE"/usr/lib/stoa/dualboot-check
+  "$STAGE"/usr/lib/stoa/app-names "$STAGE"/usr/lib/stoa/fix-wine "$STAGE"/usr/lib/stoa/security-helper "$STAGE"/usr/lib/stoa/users-helper "$STAGE"/usr/lib/stoa/dualboot-check
 [[ -d "$STAGE/etc/sudoers.d" ]] && find "$STAGE/etc/sudoers.d" -type f -exec chmod 0440 {} +
 
 mkdir -p "$STAGE/DEBIAN"
@@ -107,9 +107,16 @@ if [ "\$1" = install ] || [ "\$1" = upgrade ]; then
 fi
 EOF
 
+# When Ubuntu's Wine is installed again or updated, dpkg runs the postinst with "triggered".
+cat > "$STAGE/DEBIAN/triggers" <<'EOF'
+interest-noawait /usr/lib/x86_64-linux-gnu/wine/x86_64-windows
+interest-noawait /usr/lib/i386-linux-gnu/wine/i386-windows
+EOF
+
 cat > "$STAGE/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+if [ "$1" = configure ] || [ "$1" = triggered ]; then /usr/lib/stoa/fix-wine || true; fi
 [ "$1" = configure ] || exit 0
 systemctl daemon-reload 2>/dev/null || true
 systemctl enable stoa-refresh.timer stoa-select-session.service 2>/dev/null || true
