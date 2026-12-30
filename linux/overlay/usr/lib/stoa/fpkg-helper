@@ -88,6 +88,8 @@ def install_razer():
         # Always leave the person with a lighting app: OpenRGB also drives Razer keyboards and mice.
         print("Polychromatic couldn't be installed from its developers' repository - installing OpenRGB for "
               "lighting instead.", flush=True)
+        subprocess.run(["flatpak", "remote-add", "--system", "--if-not-exists", "flathub",
+                        "https://dl.flathub.org/repo/flathub.flatpakrepo"], env=ENV)  # (Stoa adds it for each person)
         subprocess.run(["flatpak", "install", "--system", "-y", "--noninteractive", "flathub", "org.openrgb.OpenRGB"],
                        env=ENV)
     # The OpenRazer daemon runs in each person's session; start it for every account, now and future ones.
