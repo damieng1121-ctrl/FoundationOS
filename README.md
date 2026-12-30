@@ -34,7 +34,7 @@ See **[linux/README.md](linux/README.md)** for downloading the ISO, testing it i
 
 Stoa can be repaired without reinstalling it. Files, apps and settings stay as they are.
 
-**With recovery mode** (nothing else needed): in the start-up menu choose **Advanced options**, then an entry ending in **(recovery mode)**, and press Enter at "Press Enter for maintenance". (No start-up menu? Tap Esc as the PC starts.) Then type these, one at a time:
+**With recovery mode** (nothing else needed): in the start-up menu choose **Advanced options**, then an entry ending in **(recovery mode)**, and press Enter at "Press Enter for maintenance". (No start-up menu? Tap Esc once as the PC starts. If that leaves you at a `grub>` prompt, type `normal`, press Enter and tap Esc once.) Then type these, one at a time:
 
 ```bash
 systemctl start NetworkManager
