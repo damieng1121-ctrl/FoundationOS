@@ -1,0 +1,23 @@
+#!/bin/sh
+# The installer (Calamares) runs "setxkbmap" when someone picks a keyboard. The real one only reaches X11 programs, so
+# stoa-installer puts this one in its place: it tells labwc, and everything from then on, the password above all, is typed
+# with that keyboard.
+layout='' variant='' options=''
+environment="${STOA_LABWC_ENVIRONMENT:-/etc/xdg/labwc/environment}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -print) # what the installer starts from (with "us,ru", the Russian one is the person's own)
+      layout="$(sed -n 's/^XKB_DEFAULT_LAYOUT=//p' "$environment" 2>/dev/null)"
+      variant="$(sed -n 's/^XKB_DEFAULT_VARIANT=//p' "$environment" 2>/dev/null)"
+      layout="${layout##*,}" variant="${variant##*,}"
+      echo "xkb_symbols { include \"pc+${layout:-us}${variant:+($variant)}+inet(evdev)\" };"
+      exit ;;
+    -layout) layout="$2"; shift ;;
+    -variant) variant="$2"; shift ;;
+    -option) options="$2"; shift ;;
+  esac
+  [ $# -gt 0 ] && shift
+done
+[ -n "$layout" ] || exit 0
+printf 'XKB_DEFAULT_%s\n' "LAYOUT=$layout" "VARIANT=$variant" "OPTIONS=$options" > "$environment"
+pkill -HUP -x labwc

@@ -7,4 +7,5 @@ fi
 # Before the installer: check Windows can safely be kept alongside Stoa.
 /usr/lib/stoa/dualboot-check || exit 0
 export QT_QPA_PLATFORM="wayland;xcb"
-exec sudo -E calamares "$@"
+# With a "setxkbmap" of its own, so that the keyboard picked in the installer is the one it's typed with.
+exec sudo -E env PATH="/usr/lib/stoa/installer:$PATH" calamares "$@"
