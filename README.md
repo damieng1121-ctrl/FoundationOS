@@ -45,6 +45,8 @@ systemctl start NetworkManager
 ```
 
 - If it can't reach the update service, join your Wi-Fi first: `nmcli --ask device wifi connect 'NETWORK NAME'`
+- Wi-Fi won't join? Plug in an Android phone by USB and switch on USB tethering. It connects by itself.
+- No internet at all, and signing in only brings you back to the login screen (versions before 0.2.0+77)? This makes the desktop wait until the login screen has closed, so you can sign in and update from there: `sed -i '2i sleep 8' /usr/bin/stoa-session`
 - `ls /home` lists the usernames, `passwd USERNAME` sets a new password and `reboot` restarts the PC.
 
 **With a Stoa USB stick** (any version): start the PC from the stick, connect to the internet, open the Terminal and run these two commands. They find the Stoa on the PC's drives, show its usernames, install the newest update and offer to set a new password.
