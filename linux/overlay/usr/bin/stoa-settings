@@ -272,7 +272,8 @@ def display_dialog(parent):
             changed = True
         if changed:
             note = Gtk.MessageDialog(transient_for=parent, modal=True, message_type=Gtk.MessageType.INFO,
-                                     buttons=Gtk.ButtonsType.OK, text="Sign out and back in to use the new setting")
+                                     buttons=Gtk.ButtonsType.OK,
+                                     text=f"{sessionenv.sign_in_again()} to use the new setting")
             note.run()
             note.destroy()
         auto = True

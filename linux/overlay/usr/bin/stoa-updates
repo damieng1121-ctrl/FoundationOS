@@ -16,6 +16,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk, Pango  # noqa: E402
 
 import osupdate  # noqa: E402
+import sessionenv  # noqa: E402
 import stoa_ui as ui  # noqa: E402
 
 HELPER = "/usr/lib/stoa/fpkg-helper"
@@ -128,23 +129,38 @@ class Updates(Gtk.Window):
             self._fill(self.apps_card, "Couldn't check app updates", "Check the internet connection.")
         return False
 
+    def _offer(self, title, text, label, command):
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO, text=title)
+        d.format_secondary_text(text)
+        d.add_button("Later", Gtk.ResponseType.CANCEL)
+        d.add_button(label, Gtk.ResponseType.OK)
+        if d.run() == Gtk.ResponseType.OK:
+            subprocess.Popen(command)
+        d.destroy()
+
+    def _offer_restart(self, title, text):
+        self._offer(title, text + " Save your work first.", "Restart now", ["systemctl", "reboot"])
+
     def update_stoa(self):
         def done(rc):
             if rc == 0:
                 osupdate.forget_cache()
                 self.refresh()
-                d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
-                                      text="Stoa is updated")
-                d.format_secondary_text("Sign out and back in to start using the new features.")
-                d.add_button("Later", Gtk.ResponseType.CANCEL)
-                d.add_button("Sign out now", Gtk.ResponseType.OK)
-                if d.run() == Gtk.ResponseType.OK:
-                    subprocess.Popen(["labwc", "--exit"])
-                d.destroy()
+                if sessionenv.nvidia_update():
+                    self._offer_restart("Stoa is updated", "Restart the PC to start using the new features and your "
+                                        "new graphics driver.")
+                else:
+                    self._offer("Stoa is updated", "Sign out and back in to start using the new features.",
+                                "Sign out now", ["labwc", "--exit"])
         ui.CommandRunner(self, "Updating Stoa", ["pkexec", HELPER, "os-update"], on_done=done)
 
     def update_apps(self):
-        ui.CommandRunner(self, "Installing updates", ["fpkg", "update"], on_done=lambda rc: self.refresh())
+        def done(_rc):
+            self.refresh()
+            if sessionenv.nvidia_update():
+                self._offer_restart("Restart to finish updating", "Your graphics driver was updated. Until the PC "
+                                    "restarts, apps you open can flicker, feel slow or not start.")
+        ui.CommandRunner(self, "Installing updates", ["fpkg", "update"], on_done=done)
 
     def _auto_toggled(self, cb):
         r = subprocess.run(["pkexec", HELPER, "os-update-auto", "on" if cb.get_active() else "off"])

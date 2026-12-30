@@ -183,15 +183,22 @@ def _session_context(cards):
     return "\n".join([cards, *sessionenv.sign_in_problems(7)[-4:], sessionenv.session_logs(12)])[:1450]
 
 
-def check_graphics():
-    """The desktop is drawing without the graphics card (stoa-session leaves the reason), or on a basic driver."""
+def _slow_reason():
+    """Why the desktop is drawn without the graphics card this time: stoa-session leaves the reason ('' if it isn't)."""
     import sessionenv
-    flag = os.path.join(sessionenv.CACHE, "stoa", "software-rendering")
     try:
-        with open(flag) as f:
-            reason = f.read().strip()
+        with open(os.path.join(sessionenv.CACHE, "stoa", "software-rendering")) as f:
+            return f.read().strip()
     except OSError:
-        reason = ""
+        return ""
+
+
+def check_graphics():
+    """The desktop is drawing without the graphics card, or on a basic driver."""
+    import sessionenv
+    reason = _slow_reason()
+    if reason == "nvidia-restart":
+        return None  # check_restart explains it
     menu = "sign out and choose Stoa in the login screen's session menu (the lines at the top right)."
     if os.environ.get("STOA_COMPAT"):
         if not glob.glob("/dev/dri/renderD*"):
@@ -344,6 +351,15 @@ def check_razer():
 
 
 def check_restart():
+    import sessionenv
+    update = sessionenv.nvidia_update()
+    if update:
+        slow = _slow_reason() == "nvidia-restart"  # signed out and in since: worth saying again
+        return Issue("restart-nvidia" + ("-slow" if slow else ""), "Restart to finish updating your graphics driver",
+                     ("The desktop is drawn without your graphics card until then, so it feels slower. " if slow else
+                      "Until then, apps you open can flicker, feel slow or not start. ") +
+                     "Signing out isn't enough. Save your work, then restart.", "problem", "Restart now",
+                     f"NVIDIA driver {update[0]} is still running; {update[1]} was installed since the PC started.")
     if os.path.exists("/var/run/reboot-required"):
         return Issue("restart", "Restart to finish a security update",
                      "Security fixes have been installed and take effect when the PC restarts. Save your work, then "
@@ -517,11 +533,12 @@ def fix(issue_id):
         return False, f"That didn't work: {msg}"
     if issue_id == "safe-graphics":
         sessionenv.use_normal_graphics()
-        return True, "Done. Sign out and back in to use the graphics card. If it doesn't work, Stoa goes back by itself."
+        return True, (f"Done. {sessionenv.sign_in_again()} to use the graphics card. If it doesn't work, Stoa goes "
+                      "back by itself.")
     if issue_id in ("engine", "engine-tip"):
         sessionenv.set_engine(True)
-        return True, "Done. Sign out and back in to start using the new graphics engine."
-    if issue_id == "restart":
+        return True, f"Done. {sessionenv.sign_in_again()} to start using the new graphics engine."
+    if issue_id.startswith("restart"):
         subprocess.Popen(["systemctl", "reboot"], start_new_session=True)
         return True, "Restarting..."
     if issue_id == "signatures":
@@ -605,7 +622,8 @@ def watch(interval=600):
         state = _load_state()
         _nvidia_addons_by_themselves(state)
         _save_state(state)
-    time.sleep(90)
+    if _slow_reason() != "nvidia-restart":  # that's worth saying straight away
+        time.sleep(90)
     while True:
         if not _quiet():
             state = _load_state()

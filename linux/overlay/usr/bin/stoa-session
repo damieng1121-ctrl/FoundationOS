@@ -190,9 +190,20 @@ was='' tried_with=''
 [ -r "$SIGN_IN" ] && read -r was tried_with < "$SIGN_IN"
 [ "$tried_with" = "$setup" ] || was=''
 rate_failed trying
+# NVIDIA's driver was updated since the PC started: the new files don't work with the old driver, which runs until the
+# PC restarts. So the card can't draw the desktop this time. That says nothing about these settings or the new engine.
+nvidia_updated() {
+  new="$(readlink -f /usr/lib/x86_64-linux-gnu/libEGL_nvidia.so.0 2>/dev/null)"
+  new="${new##*.so.}"
+  case "$nvidia/$new" in /*|*/) return 1 ;; */*.*) [ "$new" != "$nvidia" ] ;; *) return 1 ;; esac
+}
 if [ "$1" = "--safe" ]; then
   log "safe graphics were chosen at the login screen"
   slow asked
+  step=safe
+elif [ "$virt" = none ] && nvidia_updated; then
+  log "NVIDIA's driver was updated from $nvidia to $new: using safe graphics until the PC restarts"
+  slow nvidia-restart
   step=safe
 elif [ "$virt" = none ]; then
   case "$was" in

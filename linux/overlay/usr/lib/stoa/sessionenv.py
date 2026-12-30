@@ -112,6 +112,30 @@ def engine_failure():
             }.get(reason, "it had a problem")
 
 
+# ------------------------------------------------------------------ NVIDIA driver updates
+
+NVIDIA_RUNNING = "/sys/module/nvidia/version"
+NVIDIA_FILES = "/usr/lib/x86_64-linux-gnu/libEGL_nvidia.so.0"  # a link to libEGL_nvidia.so.<version>
+
+
+def nvidia_update():
+    """NVIDIA's driver was updated since the PC started: (the version still running, the new one), otherwise None.
+    Until a restart, programs opened from then on can't use the graphics card, and after signing out nor can the
+    desktop. (stoa-session checks the same.)"""
+    try:
+        with open(NVIDIA_RUNNING) as f:
+            running = f.read().strip()
+    except OSError:
+        return None
+    new = os.path.realpath(NVIDIA_FILES).rpartition(".so.")[2]
+    return (running, new) if running and "." in new and new != running else None
+
+
+def sign_in_again():
+    """What makes the desktop use something new. Usually signing out and in is enough."""
+    return "Restart the PC" if nvidia_update() else "Sign out and back in"
+
+
 # ------------------------------------------------------------------ does the desktop work on this PC?
 
 def sign_in_state():
