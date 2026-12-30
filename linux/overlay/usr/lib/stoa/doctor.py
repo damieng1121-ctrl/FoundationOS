@@ -310,9 +310,9 @@ def check_graphics_engine():
     ver = _nvidia_driver()
     if not sessionenv.engine_wanted() and ver.split(".")[0].isdigit() and int(ver.split(".")[0]) >= 555:
         return Issue("engine-tip", "Smoother graphics for your NVIDIA card",
-                     "Stoa's new graphics engine (preview) keeps every frame in step with NVIDIA's driver, which "
-                     "fixes stutter and flicker in games and menus. If it doesn't work on this PC, Stoa switches "
-                     "back by itself.", "tip", "Turn it on")
+                     "Stoa's new graphics engine keeps every frame in step with NVIDIA's driver. That stops Chrome from "
+                     "flickering, and games and menus from stuttering. If it doesn't work on this PC, Stoa switches "
+                     "back by itself.", "tip", "Turn it on", once=True)
     return None
 
 
