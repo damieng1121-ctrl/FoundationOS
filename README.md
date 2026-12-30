@@ -30,6 +30,33 @@ Stoa has three tracks:
 
 See **[linux/README.md](linux/README.md)** for downloading the ISO, testing it in a VM and building it yourself.
 
+### Can't sign in, or the desktop won't start?
+
+Stoa can be repaired without reinstalling it. Files, apps and settings stay as they are.
+
+**With recovery mode** (nothing else needed): in the start-up menu choose **Advanced options**, then an entry ending in **(recovery mode)**, and press Enter at "Press Enter for maintenance". (No start-up menu? Tap Esc as the PC starts.) Then type these, one at a time:
+
+```bash
+systemctl start NetworkManager
+```
+
+```bash
+/usr/lib/stoa/fpkg-helper os-update
+```
+
+- If it can't reach the update service, join your Wi-Fi first: `nmcli --ask device wifi connect 'NETWORK NAME'`
+- `ls /home` lists the usernames, `passwd USERNAME` sets a new password and `reboot` restarts the PC.
+
+**With a Stoa USB stick** (any version): start the PC from the stick, connect to the internet, open the Terminal and run these two commands. They find the Stoa on the PC's drives, show its usernames, install the newest update and offer to set a new password.
+
+```bash
+curl -O https://raw.githubusercontent.com/damieng1121-ctrl/foundationos/HEAD/rescue.sh
+```
+
+```bash
+sudo bash rescue.sh
+```
+
 ## Research kernel
 
 ![Stoa research kernel desktop](docs/desktop-paint.png)
