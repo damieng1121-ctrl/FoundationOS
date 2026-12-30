@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""Stoa's Terminal: a window for typing commands, where copying and pasting work the way they do on Windows.
+
+  stoa-terminal [OPTIONS] [COMMAND [ARGUMENT...]]
+
+  --title TITLE                 what to call the window
+  --working-directory FOLDER    the folder to start in
+  --hold                        leave the window open when the command has ended
+
+Right-click for Copy, Paste and the rest. Ctrl+V pastes. Ctrl+C copies when text is selected; otherwise it stops what's
+running, as in any terminal. Without VTE, the library that draws the text, foot opens instead."""
+import json
+import os
+import pwd
+import shlex
+import subprocess
+import sys
+
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "stoa", "terminal.json")
+FONT = "DejaVu Sans Mono 11"
+BACKGROUND, TEXT, COLOURS = "#0d1117", "#d6deeb", (   # the first eight are the ones in /etc/xdg/foot/foot.ini
+    "#1a2238 #ff7b72 #7ee787 #e3b341 #79c0ff #d2a8ff #56d4dd #d6deeb "
+    "#6e7a99 #ffa198 #a5f0ab #f0cf65 #a5d6ff #e2c5ff #8ce6ec #ffffff").split()
+LINK = r"https?://[^\s<>\"'`{}|\\^\[\]]*[^\s<>\"'`{}|\\^\[\].,;:!?()]"
+CASELESS, MULTILINE = 0x8, 0x400   # PCRE2's names for these flags
+
+
+def options(args):
+    """The title, folder, whether to hold, and the command. foot's and xterm's short names for them work too."""
+    got, args = {"title": None, "folder": None, "hold": False}, list(args)
+    names = {"--title": "title", "-T": "title", "--working-directory": "folder", "-D": "folder"}
+    while args and args[0].startswith("-"):
+        name, equals, value = args.pop(0).partition("=")
+        if name in ("--", "-e", "-x"):
+            if len(args) == 1 and " " in args[0]:   # xterm -e "command argument"
+                args = ["sh", "-c", args[0]]
+            break
+        if name in ("--hold", "-H"):
+            got["hold"] = True
+        elif name in names and (equals or args):
+            got[names[name]] = value if equals else args.pop(0)
+        else:
+            print(__doc__)
+            sys.exit(name not in ("--help", "-h"))
+    return got["title"], got["folder"], got["hold"], args
+
+
+def start_foot(title, folder, hold, command):
+    os.execvp("foot", ["foot", *([f"--title={title}"] if title else []), *(["--hold"] if hold else []),
+                       *([f"--working-directory={folder}"] if folder else []), *command])
+
+
+sys.path.insert(0, "/usr/lib/stoa")
+try:
+    import gi
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Vte", "2.91")
+    from gi.repository import Gdk, GLib, Gtk, Pango, Vte
+except (ImportError, ValueError):
+    start_foot(*options(sys.argv[1:]))
+import stoa_ui as ui  # noqa: E402
+
+
+def colour(text):
+    c = Gdk.RGBA()
+    c.parse(text)
+    return c
+
+
+def shell():
+    path = os.environ.get("SHELL") or pwd.getpwuid(os.getuid()).pw_shell
+    return path if os.access(path, os.X_OK) else "/bin/bash"
+
+
+class Tab(Gtk.ScrolledWindow):
+    """One terminal: its text, its menu, and the shell or command running in it."""
+
+    def __init__(self, window, folder, command=(), hold=False):
+        super().__init__()
+        self.window, self.pid, self.hold, self.is_shell = window, None, hold, not command
+        self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.term = t = Vte.Terminal()
+        t.set_font(Pango.FontDescription(FONT))
+        t.set_font_scale(window.zoom)
+        t.set_colors(colour(TEXT), colour(BACKGROUND), [colour(c) for c in COLOURS])
+        t.set_scrollback_lines(20000)
+        t.set_scroll_on_output(False)
+        t.set_scroll_on_keystroke(True)
+        t.set_audible_bell(False)
+        t.set_allow_hyperlink(True)
+        link = t.match_add_regex(Vte.Regex.new_for_match(LINK, -1, CASELESS | MULTILINE), 0)
+        t.match_set_cursor_name(link, "pointer")
+        t.connect("button-press-event", self.on_click)
+        t.connect("popup-menu", lambda *_: self.menu() or True)   # the keyboard's menu key
+        t.connect("scroll-event", self.on_scroll)
+        t.connect("window-title-changed", lambda *_: window.name_tabs())
+        t.connect("child-exited", self.on_end)
+        self.add(t)
+        self.label = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, width_chars=16, max_width_chars=24)
+        self.show_all()
+        t.spawn_async(Vte.PtyFlags.DEFAULT, folder, list(command) or [shell()], None, GLib.SpawnFlags.SEARCH_PATH,
+                      None, None, -1, None, self.on_start)
+
+    def on_start(self, _term, pid, error):
+        self.pid = pid if error is None else None
+        if error is not None:
+            self.is_shell, self.hold = False, True
+            self.term.feed(f"This couldn't be started: {error.message}\r\n".encode())
+
+    def on_end(self, *_):
+        self.pid = None
+        if self.hold:
+            self.term.feed(b"\r\n[This has ended. You can close the window.]")
+        else:
+            self.window.remove_tab(self)
+
+    def running(self):
+        """The program that would be stopped by closing this tab, unless it's only a shell waiting for a command."""
+        if not (self.is_shell and self.pid):
+            return None
+        try:
+            front = os.tcgetpgrp(self.term.get_pty().get_fd())
+            if front in (self.pid, 0, -1):
+                return None
+            with open(f"/proc/{front}/comm") as f:
+                return f.read().strip()
+        except (OSError, AttributeError):
+            return None
+
+    def folder(self):
+        """The folder the shell is in now."""
+        try:
+            return os.readlink(f"/proc/{self.pid}/cwd")
+        except OSError:
+            return os.path.expanduser("~")
+
+    def title(self):
+        return self.window.fixed_title or self.term.get_window_title() or "Terminal"
+
+    # -------------------------------------------------------------- copy and paste
+
+    def copy(self):
+        if not self.term.get_has_selection():
+            return False   # so that Ctrl+C reaches the program
+        self.term.copy_clipboard_format(Vte.Format.TEXT)
+        self.term.unselect_all()   # and the next Ctrl+C does as well
+        return True
+
+    def paste(self):
+        self.term.paste_clipboard()
+        self.term.grab_focus()
+        return True
+
+    # ---------------------------------------------------------------- the mouse
+
+    def link_at(self, ev):
+        return ev and (self.term.hyperlink_check_event(ev) or self.term.match_check_event(ev)[0])
+
+    def on_click(self, _term, ev):
+        if ev.type != Gdk.EventType.BUTTON_PRESS:
+            return False
+        if ev.button == 3:
+            self.menu(ev)
+            return True
+        link = ev.button == 1 and ev.state & Gdk.ModifierType.CONTROL_MASK and self.link_at(ev)
+        if link:
+            ui.spawn("xdg-open", link)
+        return bool(link)
+
+    def on_scroll(self, _term, ev):
+        if not ev.state & Gdk.ModifierType.CONTROL_MASK:
+            return False
+        moved, _x, y = ev.get_scroll_deltas()
+        step = -y if moved else {Gdk.ScrollDirection.UP: 1, Gdk.ScrollDirection.DOWN: -1}.get(ev.direction, 0)
+        if step:
+            self.window.set_zoom(self.window.zoom * (1.1 if step > 0 else 1 / 1.1))
+        return True
+
+    def menu(self, ev=None):
+        w, link = self.window, self.link_at(ev)
+        m = self._menu = Gtk.Menu()   # kept, or Python would throw it away while it's open
+        m.attach_to_widget(w, None)   # to the window: next to the text, it would take over its font
+
+        def add(label, do, key="", enabled=True):
+            it = Gtk.MenuItem(label=label, sensitive=enabled)
+            if key:
+                it.get_child().set_accel(*Gtk.accelerator_parse(key))   # only shows it: Window does the work
+            it.connect("activate", lambda *_: do())
+            m.append(it)
+
+        add("Copy", self.copy, "<Control>c", self.term.get_has_selection())
+        add("Paste", self.paste, "<Control>v")
+        add("Select all", self.term.select_all, "<Control><Shift>a")
+        m.append(Gtk.SeparatorMenuItem())
+        if link:
+            add("Open link", lambda: ui.spawn("xdg-open", link))
+            add("Copy link", lambda: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(link, -1))
+            m.append(Gtk.SeparatorMenuItem())
+        add("New tab", w.new_tab, "<Control><Shift>t")
+        add("New window", w.new_window, "<Control><Shift>n")
+        add("Open this folder in Files", lambda: ui.spawn("thunar", self.folder()))
+        m.append(Gtk.SeparatorMenuItem())
+        add("Find…", w.find, "<Control><Shift>f")
+        add("Larger text", lambda: w.set_zoom(w.zoom * 1.1), "<Control>plus")
+        add("Smaller text", lambda: w.set_zoom(w.zoom / 1.1), "<Control>minus")
+        add("Normal size", lambda: w.set_zoom(1), "<Control>0", abs(w.zoom - 1) > 0.01)
+        m.show_all()
+        if ev:
+            m.popup_at_pointer(ev)
+        else:
+            m.popup_at_widget(self.term, Gdk.Gravity.CENTER, Gdk.Gravity.CENTER, None)
+
+
+class Window(Gtk.Window):
+    def __init__(self, title, folder, hold, command):
+        super().__init__(title=title or "Terminal")
+        self.fixed_title, self.zoom = title, 1
+        try:
+            with open(CONFIG) as f:
+                self.zoom = min(5, max(0.4, float(json.load(f)["zoom"])))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        self.set_icon_name("utilities-terminal")
+        self.set_default_size(*ui.fit_size(900, 560))
+        self.connect("delete-event", lambda *_: not self.may_close(self.tabs()))
+        self.connect("destroy", Gtk.main_quit)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(f"vte-terminal {{ padding: 8px 10px; }} scrolledwindow {{ background: {BACKGROUND}; }} "
+                           "notebook tab button { padding: 0; min-width: 20px; min-height: 20px; }".encode())
+        Gtk.StyleContext.add_provider_for_screen(self.get_screen(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.search = Gtk.SearchEntry(placeholder_text="Find in this terminal", width_chars=30)
+        self.search.connect("search-changed", self.on_search)
+        self.search.connect("activate", lambda *_: self.tab().term.search_find_previous())
+        self.search.connect("previous-match", lambda *_: self.tab().term.search_find_previous())
+        self.search.connect("next-match", lambda *_: self.tab().term.search_find_next())
+        self.search.connect("stop-search", lambda *_: self.search_bar.hide() or self.tab().term.grab_focus())
+        self.search_bar = Gtk.Box(border_width=6)
+        self.search_bar.pack_end(self.search, False, False, 0)
+        self.search_bar.set_no_show_all(True)
+        self.search.show()
+        box.pack_start(self.search_bar, False, False, 0)
+        self.book = Gtk.Notebook(show_tabs=False, show_border=False, scrollable=True)
+        self.book.connect("switch-page", lambda *_: GLib.idle_add(self.name_tabs))
+        box.pack_start(self.book, True, True, 0)
+        self.add(box)
+
+        keys = Gtk.AccelGroup()   # these come before the program running in the terminal; False lets it have the key
+        for names, do in ((("<Control>c",), lambda: self.tab().copy()),
+                          (("<Control><Shift>c", "<Control>Insert"), lambda: self.tab().copy() or True),
+                          (("<Control>v", "<Control><Shift>v", "<Shift>Insert"), lambda: self.tab().paste()),
+                          (("<Control><Shift>a",), lambda: self.tab().term.select_all()),
+                          (("<Control><Shift>t",), self.new_tab),
+                          (("<Control><Shift>n",), self.new_window),
+                          (("<Control><Shift>w",), self.close_tab),
+                          (("<Control><Shift>f",), self.find),
+                          (("<Control>plus", "<Control>equal", "<Control>KP_Add"),
+                           lambda: self.set_zoom(self.zoom * 1.1)),
+                          (("<Control>minus", "<Control>KP_Subtract"), lambda: self.set_zoom(self.zoom / 1.1)),
+                          (("<Control>0", "<Control>KP_0"), lambda: self.set_zoom(1))):
+            for name in names:
+                keys.connect(*Gtk.accelerator_parse(name), 0, lambda *_a, do=do: do() is not False)
+        self.add_accel_group(keys)
+        self.connect("key-press-event", self.on_key)
+
+        box.show_all()
+        self.add_tab(Tab(self, folder, command, hold))
+        self.show()
+
+    # ---------------------------------------------------------------------- tabs
+
+    def tabs(self):
+        return [self.book.get_nth_page(i) for i in range(self.book.get_n_pages())]
+
+    def tab(self):
+        return self.book.get_nth_page(self.book.get_current_page())
+
+    def add_tab(self, tab):
+        close = Gtk.Button(relief=Gtk.ReliefStyle.NONE, focus_on_click=False, tooltip_text="Close this tab")
+        close.add(Gtk.Image.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU))
+        close.connect("clicked", lambda *_: self.close_tab(tab))
+        head = Gtk.Box(spacing=6)
+        head.pack_start(tab.label, True, True, 0)
+        head.pack_start(close, False, False, 0)
+        head.show_all()
+        self.book.append_page(tab, head)
+        self.book.set_tab_reorderable(tab, True)
+        self.book.set_show_tabs(self.book.get_n_pages() > 1)
+        self.book.set_current_page(-1)
+        tab.term.grab_focus()
+        self.name_tabs()
+
+    def new_tab(self):
+        self.add_tab(Tab(self, self.tab().folder()))
+
+    def new_window(self):
+        ui.spawn("stoa-terminal", "--working-directory", self.tab().folder())
+
+    def close_tab(self, tab=None):
+        tab = tab or self.tab()
+        if self.may_close([tab]):
+            self.remove_tab(tab)
+
+    def remove_tab(self, tab):
+        if self.book.page_num(tab) < 0:
+            return
+        if self.book.get_n_pages() == 1:
+            self.destroy()
+            return
+        self.book.remove_page(self.book.page_num(tab))
+        self.book.set_show_tabs(self.book.get_n_pages() > 1)
+        self.tab().term.grab_focus()
+
+    def on_key(self, _window, ev):
+        """Ctrl+Tab and Ctrl+Shift+Tab go round the tabs. (GTK doesn't take Tab in an AccelGroup.)"""
+        if ev.keyval not in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab) or not ev.state & Gdk.ModifierType.CONTROL_MASK:
+            return False
+        step = -1 if ev.state & Gdk.ModifierType.SHIFT_MASK else 1
+        self.book.set_current_page((self.book.get_current_page() + step) % self.book.get_n_pages())
+        self.tab().term.grab_focus()
+        return True
+
+    def name_tabs(self):
+        for tab in self.tabs():
+            tab.label.set_text(tab.title())
+        if self.tabs():
+            self.set_title(self.tab().title())
+
+    def may_close(self, tabs):
+        names = [n for n in (t.running() for t in tabs) if n]
+        if not names:
+            return True
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                              text=f"Stop {' and '.join(dict.fromkeys(names))}?",
+                              secondary_text="It's still running here, and closing the Terminal stops it.")
+        d.add_button("Keep it running", Gtk.ResponseType.CANCEL)
+        ui.css(d.add_button("Stop and close", Gtk.ResponseType.OK), "destructive-action")
+        d.set_default_response(Gtk.ResponseType.CANCEL)
+        answer = d.run()
+        d.destroy()
+        return answer == Gtk.ResponseType.OK
+
+    # ---------------------------------------------------------- text size and find
+
+    def set_zoom(self, zoom):
+        self.zoom = min(5, max(0.4, zoom))
+        for tab in self.tabs():
+            tab.term.set_font_scale(self.zoom)
+        try:
+            os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+            with open(CONFIG, "w") as f:
+                json.dump({"zoom": round(self.zoom, 3)}, f)
+        except OSError:
+            pass
+
+    def find(self):
+        self.search_bar.show()
+        self.search.grab_focus()
+
+    def on_search(self, entry):
+        term, text = self.tab().term, entry.get_text().replace("\\E", "\\E\\\\E\\Q")
+        term.search_set_regex(Vte.Regex.new_for_search(f"\\Q{text}\\E", -1, CASELESS | MULTILINE) if text else None, 0)
+        term.search_set_wrap_around(True)
+        if text:
+            term.search_find_previous()
+
+
+def main():
+    title, folder, hold, command = options(sys.argv[1:])
+    folder = os.path.abspath(os.path.expanduser(folder or "."))
+    if not os.path.isdir(folder) or folder == "/":
+        folder = os.path.expanduser("~")
+    GLib.set_prgname("stoa-terminal")   # the name the taskbar knows it by
+    if not Gtk.init_check()[0]:
+        sys.exit("The Terminal needs the desktop to be running.")
+    ui.apply_css()
+    Window(title, folder, hold, command)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

@@ -48,6 +48,10 @@ another computer, with names and a look of its own:
 - **Stoa menu** (the emblem button): search, pinned apps, All apps A–Z, Recommended (recent files), account and power.
 - **Quick Settings**: Wi-Fi with network picker, Bluetooth, Airplane mode, volume, brightness, battery.
 - **Plain names**: Files, Text Editor, Image Viewer, Document Viewer, System Monitor, Terminal.
+- **Terminal** (`stoa-terminal`): copying and pasting work as they do on Windows. Right-click for Copy, Paste, Open link,
+  tabs, Find and text size; Ctrl+V pastes, and Ctrl+C copies when text is selected (otherwise it stops what's running).
+  It asks before it closes on something that's still running. The text is drawn by VTE; where that isn't installed yet,
+  `foot` opens instead.
 - `stoa-toplevels` (Rust, `shell/toplevels/`) feeds the bar the list of open windows, and says when one fills the
   screen. labwc 0.7 (the standard engine) doesn't report windows that open in full screen, and some games never ask for
   it, so the helper also looks at the window's size (X11) and at the edge of the screen (Wayland).
@@ -67,6 +71,7 @@ another computer, with names and a look of its own:
 | Super+Shift+S / Print | Screenshot (area / full) |
 | Super+←/→/↑/↓ | Snap left/right, maximise, minimise |
 | Super+Shift+Enter | Full screen on/off, for any window |
+| Ctrl+Alt+T or Super+Enter | Terminal |
 | Alt+Tab, Alt+F4 | Switch / close windows |
 
 ## Stoa AI

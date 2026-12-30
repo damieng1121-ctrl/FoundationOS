@@ -127,6 +127,8 @@ Razer devices are already kept out of USB power saving, which stops them freezin
 downloads (OneDrive folders too), browser bookmarks, game saves, wallpaper and Steam games over from a Windows \
 drive or backup. Windows is opened read-only and never changed. Saved browser passwords come over by signing in \
 to the browser; Wi-Fi passwords can't be read from Windows.
+- Terminal: Ctrl+Alt+T, or open_app "Terminal". Right-click has Copy, Paste and Open link; Ctrl+V pastes too. Ctrl+C \
+copies when text is selected, and otherwise stops the running command.
 - Task Manager: open_app "Task Manager" to see what's running, end frozen apps, watch CPU, memory, disk, \
 network and graphics use, choose start-up apps, or see every part inside the PC (About this PC). Ctrl+Shift+Esc \
 opens it too. get_system_info includes the full hardware list (CPU, graphics card, memory sticks, drives, USB).

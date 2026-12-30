@@ -576,8 +576,8 @@ def setup_mod_organizer(game=None):
             f"stoa-game-setup mod-organizer {game}", "applications-games",
             "Set up or repair Mod Organizer 2 for this game")
     refresh_menu()
-    if GUI and shutil.which("foot"):
-        subprocess.run(["foot", "--title=Mod Organizer 2 set-up", "sh", "-c", script])
+    if GUI:
+        subprocess.run(["stoa-terminal", "--title=Mod Organizer 2 set-up", "sh", "-c", script])
     else:
         subprocess.run(["sh", "-c", script])
 
@@ -1054,8 +1054,8 @@ def setup_fusion_360():
            f'"{script}" --install --default; echo; '
            'echo "If Fusion does not start or sign-in fails, see codeberg.org/cryinkfly/Autodesk-Fusion-360-on-Linux '
            '- or use Onshape from the Stoa Store."; echo; read -p "Press Enter to close" _')
-    if GUI and shutil.which("foot"):
-        subprocess.run(["foot", "--title=Fusion 360 set-up", "bash", "-c", cmd])
+    if GUI:
+        subprocess.run(["stoa-terminal", "--title=Fusion 360 set-up", "bash", "-c", cmd])
     else:
         subprocess.run(["bash", "-c", cmd])
 

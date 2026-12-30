@@ -121,6 +121,7 @@ chmod 0755 /usr/bin/fpkg /usr/bin/stoa-* /usr/lib/stoa/fpkg-helper /usr/lib/stoa
 gtk-update-icon-cache -f /usr/share/icons/hicolor || true
 /usr/lib/stoa/app-names
 /usr/lib/stoa/fix-wine
+update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator /usr/bin/stoa-terminal 60
 update-desktop-database /usr/share/applications || true
 update-desktop-database /usr/local/share/applications || true
 update-mime-database /usr/share/mime

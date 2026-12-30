@@ -261,7 +261,7 @@ class Desktop(Gtk.Window):
         add("New folder", new_folder)
         add("New text document", new_text)
         m.append(Gtk.SeparatorMenuItem())
-        add("Open in Terminal", lambda: apps.run_command(f"foot --working-directory={GLib.shell_quote(d)}"))
+        add("Open in Terminal", lambda: apps.run_command(f"stoa-terminal --working-directory={GLib.shell_quote(d)}"))
         add("Open Desktop folder", lambda: apps.run_command(f"thunar {GLib.shell_quote(d)}"))
         m.append(Gtk.SeparatorMenuItem())
         add("Display settings", lambda: apps.run_command("stoa-settings display"))

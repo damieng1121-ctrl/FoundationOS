@@ -13,7 +13,6 @@ RENAME = {
     "org.xfce.mousepad.desktop": ("Text Editor", "Write and edit text files"),
     "org.xfce.ristretto.desktop": ("Image Viewer", "View your pictures"),
     "atril.desktop": ("Document Viewer", "Open PDF and other documents"),
-    "org.codeberg.dnkl.foot.desktop": ("Terminal", "Run commands"),
     "org.gnome.Epiphany.desktop": ("Web Browser", "Browse the web"),
     "engrampa.desktop": ("Archive Manager", "Open and create .zip and other archives"),
     "pavucontrol.desktop": ("Sound", "Choose speakers, microphones and app volumes"),
@@ -23,6 +22,7 @@ RENAME = {
     "polychromatic.desktop": ("Razer Settings", "Razer lighting, DPI, polling rate and battery (Polychromatic)"),
 }
 HIDE = [
+    "org.codeberg.dnkl.foot.desktop",  # stoa-terminal opens it when it can't run itself
     "org.codeberg.dnkl.foot-server.desktop", "org.codeberg.dnkl.footclient.desktop", "lxpolkit.desktop",
     "thunar-bulk-rename.desktop", "thunar-settings.desktop", "blueman-adapters.desktop", "calamares.desktop",
     "install-debian.desktop", "wine.desktop", "winetricks.desktop", "display-im6.q16.desktop",

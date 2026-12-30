@@ -12,12 +12,13 @@ import system
 CONFIG = os.path.join(GLib.get_user_config_dir(), "stoa")
 PINS_FILE = os.path.join(CONFIG, "pinned.json")
 DEFAULT_TASKBAR_PINS = ["thunar.desktop", "org.gnome.Epiphany.desktop", "google-chrome.desktop",
-                        "stoa-store.desktop", "org.codeberg.dnkl.foot.desktop"]
+                        "stoa-store.desktop", "stoa-terminal.desktop"]
 DEFAULT_START_PINS = ["stoa-assistant.desktop", "thunar.desktop", "org.gnome.Epiphany.desktop", "google-chrome.desktop",
                       "stoa-store.desktop", "stoa-settings.desktop", "org.xfce.mousepad.desktop",
                       "org.gnome.Calculator.desktop", "org.xfce.ristretto.desktop", "stoa-taskmgr.desktop",
-                      "org.codeberg.dnkl.foot.desktop", "atril.desktop", "vlc.desktop", "fpkg-webapp-microsoft-word.desktop",
+                      "stoa-terminal.desktop", "atril.desktop", "vlc.desktop", "fpkg-webapp-microsoft-word.desktop",
                       "fpkg-webapp-microsoft-excel.desktop", "fpkg-webapp-google-drive.desktop"]
+REPLACED = {"org.codeberg.dnkl.foot.desktop": "stoa-terminal.desktop"}   # pinned before Stoa had its own
 
 
 def all_apps():
@@ -44,7 +45,7 @@ def app(desktop_id):
 def _load():
     try:
         with open(PINS_FILE) as f:
-            return json.load(f)
+            return {kind: [REPLACED.get(i, i) for i in ids] for kind, ids in json.load(f).items()}
     except (OSError, ValueError):
         return {}
 

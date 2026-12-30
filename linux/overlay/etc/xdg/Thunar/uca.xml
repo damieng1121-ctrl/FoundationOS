@@ -27,7 +27,7 @@
     <icon>security-high</icon>
     <name>Scan for viruses</name>
     <unique-id>stoa-scan</unique-id>
-    <command>foot --title "Virus scan" sh -c 'stoa-protect scan %F; echo; read -p "Press Enter to close" _'</command>
+    <command>stoa-terminal --title "Virus scan" sh -c 'stoa-protect scan %F; echo; read -p "Press Enter to close" _'</command>
     <description>Check with Stoa Protect</description>
     <patterns>*</patterns>
     <directories/>
@@ -41,7 +41,7 @@
     <icon>utilities-terminal</icon>
     <name>Open Terminal Here</name>
     <unique-id>stoa-terminal</unique-id>
-    <command>foot --working-directory %f</command>
+    <command>stoa-terminal --working-directory %f</command>
     <description>Open a terminal in this folder</description>
     <patterns>*</patterns>
     <startup-notify/>

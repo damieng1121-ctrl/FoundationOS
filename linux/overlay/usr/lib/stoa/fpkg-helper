@@ -14,7 +14,11 @@ import yaml
 CATALOG = "/usr/share/stoa/catalog.yaml"
 PKG_RE = re.compile(r"^[a-z0-9][a-z0-9.+\-]*(:[a-z0-9]+)?$")
 ENV = {**os.environ, "DEBIAN_FRONTEND": "noninteractive", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
-APT = ["apt-get", "-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
+APT = ["apt-get", "-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold",
+       "-o", "DPkg::Lock::Timeout=300"]   # wait while something else is installing, rather than fail
+# Packages that this version makes use of and older installations don't have. They aren't dependencies of stoa-desktop,
+# because an update must never fail just because one of them can't be downloaded at that moment.
+EXTRAS = ["gir1.2-vte-2.91"]   # draws the text in stoa-terminal, which opens foot without it
 
 
 def sh(cmd):
@@ -29,6 +33,15 @@ def pkgs(names):
         if not PKG_RE.match(n):
             sys.exit(f"invalid package name: {n}")
     return names
+
+
+def extras():
+    """Install what's missing from EXTRAS: right after an update, and otherwise at the next refresh."""
+    for step in range(2):
+        missing = [p for p in EXTRAS if "install ok installed" not in subprocess.run(
+            ["dpkg-query", "-W", "-f=${Status}", p], env=ENV, capture_output=True, text=True).stdout]
+        if missing and subprocess.run(APT + ["install", *missing], env=ENV).returncode and step == 0:
+            subprocess.run(["apt-get", "update"], env=ENV)   # a new installation doesn't know its packages yet
 
 
 def repo_add(app_id):
@@ -476,8 +489,11 @@ def main():
             open("/etc/stoa/auto-update", "w").close()
         elif os.path.exists("/etc/stoa/auto-update"):
             os.remove("/etc/stoa/auto-update")
+    elif op == "extras":
+        extras()
     elif op == "refresh":
         sh(["apt-get", "update"])
+        extras()
         try:  # automatic Stoa feature updates, when turned on (Updates app)
             os_update(only_if_auto=True)
         except SystemExit:

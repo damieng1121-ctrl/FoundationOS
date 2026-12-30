@@ -405,10 +405,10 @@ class RunDialog(Popup):
         self.panel.pack_start(box, True, True, 0)
 
     # Stoa names first; common names from other systems also work for people switching over.
-    ALIASES = {"files": "thunar", "editor": "mousepad", "text": "mousepad", "terminal": "foot",
+    ALIASES = {"files": "thunar", "editor": "mousepad", "text": "mousepad", "terminal": "stoa-terminal",
                "settings": "stoa-settings", "store": "stoa-store", "monitor": "stoa-taskmgr",
                "ai": "stoa-assistant", "calculator": "gnome-calculator",
-               "notepad": "mousepad", "explorer": "thunar", "cmd": "foot", "powershell": "foot",
+               "notepad": "mousepad", "explorer": "thunar", "cmd": "stoa-terminal", "powershell": "stoa-terminal",
                "control": "stoa-settings", "taskmgr": "stoa-taskmgr",
                "resmon": "stoa-taskmgr performance", "perfmon": "stoa-taskmgr performance",
                "msinfo32": "stoa-taskmgr system", "dxdiag": "stoa-taskmgr system", "msconfig": "stoa-taskmgr startup", "calc": "gnome-calculator",

@@ -146,6 +146,8 @@ gir1.2-webkit2-4.1
 
 # --- Apps
 foot
+# Stoa's Terminal: the part that draws the text (without it, foot opens)
+gir1.2-vte-2.91
 thunar
 thunar-archive-plugin
 gvfs-backends

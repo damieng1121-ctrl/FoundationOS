@@ -192,7 +192,7 @@ class Accounts(Gtk.Window):
     def password_dialog(self, p):
         if p["name"] == self.me:
             # Your own password: the normal way, which checks your current password.
-            ui.spawn("foot", "--title", "Change password", "sh", "-c",
+            ui.spawn("stoa-terminal", "--title", "Change password", "sh", "-c",
                      "echo 'Change your Stoa password'; echo; passwd; echo; echo 'Press Enter to close'; read _")
             return
         d, area = self._form(f"New password for {p['full']}", "Change password")

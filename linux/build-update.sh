@@ -122,6 +122,7 @@ systemctl daemon-reload 2>/dev/null || true
 systemctl enable stoa-refresh.timer stoa-select-session.service 2>/dev/null || true
 gtk-update-icon-cache -f /usr/share/icons/hicolor 2>/dev/null || true
 /usr/lib/stoa/app-names || true
+update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator /usr/bin/stoa-terminal 60 >/dev/null || true
 update-desktop-database /usr/share/applications 2>/dev/null || true
 update-mime-database /usr/share/mime 2>/dev/null || true
 dconf update 2>/dev/null || true
@@ -189,6 +190,9 @@ for d, _dirs, files in os.walk("/usr/lib/stoa"):
                 os.remove(os.path.join(d, f))
 PY
 python3 -m compileall -q -j0 /usr/lib/stoa >/dev/null 2>&1 || true
+# Packages this version makes use of and an older installation doesn't have: they follow as soon as apt is free.
+[ ! -d /run/systemd/system ] || systemd-run --quiet --collect --no-block --unit=stoa-extras /usr/lib/stoa/fpkg-helper extras \
+  >/dev/null 2>&1 || true
 echo
 echo "Stoa is updated to $(cat /usr/share/stoa/VERSION). Sign out and back in to use the new version."
 EOF
@@ -198,6 +202,7 @@ cat > "$STAGE/DEBIAN/prerm" <<'EOF'
 set -e
 # The Python bytecode postinst made: remove it so dpkg can remove Stoa's folders cleanly.
 if [ "$1" = remove ]; then
+  update-alternatives --remove x-terminal-emulator /usr/bin/stoa-terminal >/dev/null 2>&1 || true
   find /usr/lib/stoa -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
 fi
 EOF
