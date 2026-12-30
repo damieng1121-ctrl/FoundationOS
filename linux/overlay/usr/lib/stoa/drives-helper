@@ -1,0 +1,7 @@
+#!/bin/sh
+# The part of fpkg-helper that changes drives. It has a name of its own so that the password window can say what it's for.
+case "$1" in
+  mount-drive | drive-folder | format-drive) exec /usr/lib/stoa/fpkg-helper "$@" ;;
+esac
+echo "unknown operation" >&2
+exit 2

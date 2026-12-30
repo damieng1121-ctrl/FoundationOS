@@ -306,6 +306,7 @@ TILES = [
     ("Software & Updates", "system-software-update", ["stoa-store"]),
     ("Install updates now", "software-update-available", ["stoa-updates"]),
     ("Files", "system-file-manager", ["thunar"]),
+    ("Drives", "drive-harddisk", ["stoa-drives"]),
     ("Terminal", "utilities-terminal", ["stoa-terminal"]),
     ("Edition", "preferences-desktop-theme", ["stoa-edition"]),
     ("Task Manager", "utilities-system-monitor", ["stoa-taskmgr"]),
@@ -337,6 +338,8 @@ def main():
         os.execvp("stoa-taskmgr", ["stoa-taskmgr", "system"])
     if len(sys.argv) > 1 and sys.argv[1] == "accounts":
         os.execvp("stoa-users", ["stoa-users"])
+    if len(sys.argv) > 1 and sys.argv[1] in ("drives", "storage"):
+        os.execvp("stoa-drives", ["stoa-drives"])
     win = Gtk.Window(title="Stoa Settings")
     win.set_default_size(*ui.fit_size(640, 460))
     win.set_icon_name("stoa")

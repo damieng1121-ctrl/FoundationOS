@@ -30,6 +30,8 @@ import time
 import urllib.error
 import urllib.request
 
+import drives
+
 HOME = os.path.expanduser("~")
 _DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share")
 DATA = os.path.join(_DATA, "stoa")
@@ -46,6 +48,7 @@ LOOSE = {"wine": "default", "proton": "default-proton"}   # bottles for programs
 SHARED = set(LOOSE.values())
 UNFINISHED = ".stoa-unfinished"   # in a bottle while it's being set up
 MADE_WITH = ".stoa-proton"         # the Proton that a bottle was set up with
+OUR_DRIVES = ".stoa-drives"        # the drive letters that Stoa gave a bottle
 
 
 class WinError(Exception):
@@ -639,6 +642,37 @@ def _unlink_folders(bottle):
             os.remove(d)
 
 
+def link_drives(bottle):
+    """Give a bottle the PC's other drives as D:, E: and so on, like Windows does. C: is its own folder, and Z: is the
+    whole PC. A letter that someone set up otherwise is left alone."""
+    dos, note = os.path.join(bottle, "dosdevices"), os.path.join(bottle, OUR_DRIVES)
+    if not os.path.isdir(dos):
+        return
+    try:
+        with open(note) as f:
+            ours = {str(n): str(p) for n, p in json.load(f).items()}
+    except (OSError, ValueError, AttributeError):
+        ours = {}
+    now = {}
+    want = drives.drive_letters()
+    for letter in sorted(set(want) | set(ours)):
+        link, path = os.path.join(dos, letter + ":"), want.get(letter)
+        with contextlib.suppress(OSError):
+            if os.path.lexists(link):
+                if not os.path.islink(link) or os.readlink(link) != ours.get(letter):
+                    continue   # not from here
+                if path == ours[letter]:
+                    now[letter] = path
+                    continue
+                os.remove(link)
+            if path:
+                os.symlink(path, link)
+                now[letter] = path
+    if now != ours:
+        with contextlib.suppress(OSError), open(note, "w") as f:
+            json.dump(now, f)
+
+
 def _remove(bottle, *names):
     for f in names:
         with contextlib.suppress(OSError):
@@ -841,7 +875,7 @@ def unix_path(bottle, path):
         return None
     drive = m[1].lower()
     cur = os.path.join(bottle, "drive_c") if drive == "c" else "/" if drive == "z" else \
-        os.path.join(bottle, "dosdevices", drive + ":")
+        os.path.realpath(os.path.join(bottle, "dosdevices", drive + ":"))
     for part in filter(None, re.split(r"[\\/]+", m[2])):
         nxt = os.path.join(cur, part)
         if not os.path.lexists(nxt):
@@ -962,7 +996,7 @@ def find_programs(rec, since=0.0, known=()):
             continue
         lnk = read_lnk(link)
         exe = next(filter(None, (unix_path(bottle, expand(bottle, t)) for t in lnk["target"])), None) if lnk else None
-        if not exe or not (ours or os.path.realpath(exe).startswith(root)):
+        if not exe or not (ours or os.path.realpath(exe).startswith(root) or (since and new)):
             continue   # a document, a web page, or not from this bottle
         if key not in seen:
             seen.append(key)
@@ -1003,6 +1037,7 @@ def _started(bottle, exes):
 
 def run_installer(engine, bottle, argv, arch="win64", log_name="installer"):
     """Run an installer to its end. Returns a Result."""
+    link_drives(bottle)
     cmd, env = command(engine, bottle, argv, arch)
     os.makedirs(LOGS, exist_ok=True)
     res, start = Result(), time.monotonic()
@@ -1147,12 +1182,43 @@ def restore_data(app_id, bottle, say=_say):
     say("Its saved games and settings from last time are back")
 
 
-def uninstall(app_id, delete_data=False, say=_say):
-    """Remove an installed program. Its saved games and settings are kept for next time unless delete_data."""
+def _made(path):
+    """When a folder was made, or 0 if its drive doesn't keep that."""
+    r = subprocess.run(["stat", "-c", "%W", path], capture_output=True, text=True)
+    return int(r.stdout) if r.stdout.strip().isdigit() else 0
+
+
+def note_folders(rec, since):
+    """Remember the folders outside its bottle that an installation has made since then, such as /mnt/DATA/My Game. A
+    folder that was there before, like the one of a game that a mod went into, isn't the program's to delete."""
+    root, noted = os.path.realpath(rec["bottle"]) + "/", rec.setdefault("folders", [])
+    tops = sorted([*drives.drive_letters().values(), HOME], key=len, reverse=True)
+    for p in rec.get("programs", []):
+        exe = os.path.realpath(p["exe"])
+        path = next((t for t in tops if exe.startswith(t.rstrip("/") + "/")), None)
+        if exe.startswith(root) or not path:
+            continue
+        for part in os.path.relpath(os.path.dirname(exe), path).split("/"):
+            path = os.path.join(path, part)
+            if part != "." and _made(path) >= int(since):
+                noted += [path] if path not in noted else []
+                break
+
+
+def folders_elsewhere(rec):
+    """Those of them that are still there, and that no other program is in."""
+    others = [os.path.realpath(p["exe"]) for r in load_state().values() if r.get("bottle") != rec["bottle"]
+              for p in r.get("programs") or []]
+    return [d for d in rec.get("folders", []) if os.path.isdir(d) and not any(o.startswith(d + "/") for o in others)]
+
+
+def uninstall(app_id, delete_data=False, say=_say, delete_files=False):
+    """Remove an installed program. Its saved games and settings are kept for next time unless delete_data. What it put
+    on another drive stays there unless delete_files."""
     rec = program(app_id)
     if not rec:
         raise WinError(f"{app_id} isn't a Windows program that Stoa installed.")
-    bottle = rec["bottle"]
+    bottle, away = rec["bottle"], folders_elsewhere(rec)
     if not rec.get("in_place") and os.path.isdir(bottle):
         if not wait_ended(bottle, 8):
             raise WinError(f"{rec['name']} is still running. Close it first, then try again.")
@@ -1161,6 +1227,12 @@ def uninstall(app_id, delete_data=False, say=_say):
         shutil.rmtree(bottle, ignore_errors=True)
     if delete_data:
         shutil.rmtree(os.path.join(KEPT, app_id), ignore_errors=True)
+    for folder in away:
+        if delete_files:
+            say(f"Deleting {folder}")
+            shutil.rmtree(folder, ignore_errors=True)
+        else:
+            say(f"Its files in {folder} stay there")
     remove_entries(rec)
     for old in (app_id + ".log", app_id + ".log.old"):
         with contextlib.suppress(OSError):
@@ -1213,6 +1285,7 @@ def log_path(app_id):
 def run(engine, bottle, exe, args=(), cwd=None, arch="win64", log_name="program", boost=False, on_problem=None):
     """Run a Windows program until it, and everything it started, has ended. Returns a Result.
     on_problem(result) is called as soon as something has gone wrong, at most once."""
+    link_drives(bottle)
     cmd, env = command(engine, bottle, [exe, *args], arch, boost=boost)
     os.makedirs(LOGS, exist_ok=True)
     log = log_path(log_name)

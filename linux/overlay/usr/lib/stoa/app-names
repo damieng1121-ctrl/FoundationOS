@@ -18,6 +18,8 @@ RENAME = {
     "pavucontrol.desktop": ("Sound", "Choose speakers, microphones and app volumes"),
     "blueman-manager.desktop": ("Bluetooth Devices", "Pair and manage Bluetooth devices"),
     "nm-connection-editor.desktop": ("Network Connections", "Advanced network, VPN and Wi-Fi settings"),
+    "org.gnome.DiskUtility.desktop": ("Disk Utility", "Format, partition, check and copy drives (GNOME Disks)"),
+    "org.gnome.baobab.desktop": ("Disk Space", "See which folders and files take up the space on a drive"),
     # Easy to find when you search for "Razer" (Polychromatic is the Razer settings app).
     "polychromatic.desktop": ("Razer Settings", "Razer lighting, DPI, polling rate and battery (Polychromatic)"),
 }

@@ -318,7 +318,7 @@ def install_windows(installer, app_id=None, name=None, args=None, exec_path=None
             result = winapps.run_installer(engine, bottle, argv, arch, app_id)
         rec = {"source": "windows", "name": name, "bottle": bottle, "arch": arch, "version": version or info["version"],
                "engine": engine, "programs": [p for p in old.get("programs", []) if os.path.exists(p["exe"])],
-               "links": old.get("links", []), **(extra_state or {})}
+               "links": old.get("links", []), "folders": old.get("folders", []), **(extra_state or {})}
         if exec_path:
             exe = winapps.unix_path(bottle, exec_path) or exec_path
             if os.path.exists(exe) and not any(p["exe"] == exe for p in rec["programs"]):
@@ -335,6 +335,7 @@ def install_windows(installer, app_id=None, name=None, args=None, exec_path=None
             print(f"{C['y']}!{C['0']} Nothing was installed: the installer was closed before it was finished, or it "
                   "put the program in a place Stoa doesn't know.")
             return
+        winapps.note_folders(rec, start)
         main = rec["programs"][0]
         if not given and not old:
             rec["name"] = name = main["name"]   # "My Game" says more than "mygame-setup"
@@ -735,7 +736,7 @@ def by_name(name, st):
     return name if name in st else next((i for i, r in st.items() if r["name"].lower() == name.lower()), name)
 
 
-def remove(name, delete_data=False):
+def remove(name, delete_data=False, delete_files=False):
     app = find_app(name)
     st = load_state()
     if app and app["source"] in ("apt", "apt-repo"):
@@ -751,7 +752,7 @@ def remove(name, delete_data=False):
     src = info["source"]
     if src == "windows":
         try:
-            winapps.uninstall(key, delete_data, say)
+            winapps.uninstall(key, delete_data, say, delete_files)
         except winapps.WinError as e:
             die(str(e))
         return ok(f"{info['name']} removed")
@@ -933,6 +934,8 @@ def main():
     s.add_argument("names", nargs="+")
     s.add_argument("--delete-data", action="store_true",
                    help="also delete a Windows program's saved games and settings")
+    s.add_argument("--delete-files", action="store_true",
+                   help="also delete the folder on another drive that a Windows program was installed to")
     s = sp.add_parser("search", help="search the catalog")
     s.add_argument("term", nargs="?")
     s = sp.add_parser("list", help="list installed apps")
@@ -976,7 +979,7 @@ def main():
             install_target(t, a.yes, a.with_engine, a.in_place, a.name, shlex.split(a.with_args), a.desktop)
     elif a.cmd == "remove":
         for n in a.names:
-            remove(n, a.delete_data)
+            remove(n, a.delete_data, a.delete_files)
     elif a.cmd == "search":
         cmd_search(a)
     elif a.cmd == "list":

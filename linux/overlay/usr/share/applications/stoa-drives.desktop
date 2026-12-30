@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Drives
+Comment=See how full your drives are, make room, and format or eject them
+Exec=stoa-drives
+Icon=drive-harddisk
+Categories=System;Settings;
+Keywords=disk;drive;disk management;disk utility;partition;format;erase;storage;space;full;free;usb;ssd;hard drive;letter;d:;e:;eject;

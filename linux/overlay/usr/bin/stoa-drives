@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""Drives: what's in this PC, how full it is, and what to do about it.
+
+  stoa-drives           the window
+  stoa-drives --list    the same as text
+
+Looking at drives needs no password. Partitions and checking are left to GNOME Disks, and finding out what takes up the
+space to GNOME's Disk Usage Analyzer: Stoa calls them Disk Utility and Disk Space.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import threading
+
+sys.path.insert(0, "/usr/lib/stoa")
+import drives  # noqa: E402
+from drives import human  # noqa: E402
+
+HELPER = "/usr/lib/stoa/drives-helper"
+ICONS = {"Hard disk": "drive-harddisk", "SSD": "drive-harddisk-system", "NVMe SSD": "drive-harddisk-system",
+         "USB drive": "drive-removable-media"}
+CSS = b"""
+.d-bar trough { background: #0d1322; border: 1px solid #2a3550; border-radius: 6px; min-height: 10px; }
+.d-bar progress { background: #4f8cff; border: none; border-radius: 6px; min-height: 10px; }
+.d-bar.d-full progress { background: #e0567a; }
+.d-warn { color: #ffb36b; }
+"""
+# What a drive can be for: its file system, and how to say that
+USES = {"ext4": ("Games, programs and files on this PC", "Best for Stoa. Windows can't read it (ext4)."),
+        "ntfs": ("This PC and Windows", "Windows and Stoa can both use it (NTFS)."),
+        "exfat": ("Every PC, Mac, TV and console", "For what you carry around (exFAT).")}
+
+
+def title(v):
+    """What to call a volume."""
+    if v["mount"] == "/":
+        return "Stoa"
+    if v["label"] and not (v["os"] and v["label"].lower() == v["os"].lower()):
+        return v["label"]
+    if v["os"]:
+        return f"Another {v['os']}" if v["os"] == "Stoa" else v["os"]
+    return "Encrypted drive" if v.get("locked") else os.path.basename(v["mount"]) if v["mount"] else \
+        f"{human(v['size'])} drive"
+
+
+def details(v):
+    """The small print of a volume."""
+    out = []
+    if v["mount"] == "/":
+        out.append("the system you're using now")
+    elif v["os"] == "Stoa":
+        out.append("an installation of Stoa that isn't running now")
+    elif v["os"]:
+        out.append(f"has {v['os']} on it")
+    out.append(drives.FS_NAMES.get(v["fs"], v["fs"]) if v["fs"] and not v.get("locked") else
+               "locked with a password" if v.get("locked") else "not formatted")
+    if v["encrypted"] and not v.get("locked"):
+        out.append("encrypted")
+    if v["letter"]:
+        out.append(f"{v['letter']}: in Windows programs")
+    if not v["mount"] and v["fs"]:
+        out.append("not open")
+    s = " · ".join(filter(None, out))
+    return s if s.startswith("exFAT") else s[:1].upper() + s[1:]
+
+
+def health_words(h):
+    if not h:
+        return "", False
+    if h.get("failing"):
+        return "this drive reports that it's failing: copy your files off it now", True
+    words = ["healthy"]
+    if h.get("bad"):
+        words = [f"{h['bad']} bad spots, keep a backup"]
+    if h.get("temperature"):
+        words.append(f"{h['temperature']} °C")
+    return " · ".join(words), bool(h.get("bad"))
+
+
+def show_list():
+    for d in drives.drives():
+        words, _bad = health_words(d["health"])
+        print(f"{d['name']}: {human(d['size'])} {d['kind']}" + (f", {words}" if words else ""))
+        for v in d["volumes"]:
+            if v["system"]:
+                continue
+            room = f"{human(v['free'])} free of {human(v['size'])}" if v["free"] is not None else human(v["size"])
+            print(f"  {title(v)}: {room} ({details(v)}){'  ' + v['mount'] if v['mount'] else ''}")
+        if d["unused"]:
+            print(f"  Unused space: {human(d['unused'])}")
+
+
+def main():
+    if "--list" in sys.argv:
+        show_list()
+        return
+    import gi
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk
+    import stoa_ui as ui
+
+    ui.apply_css()
+    p = Gtk.CssProvider()
+    p.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    win = Gtk.Window(title="Drives")
+    win.set_default_size(*ui.fit_size(760, 680))
+    win.set_icon_name("drive-harddisk")
+    win.connect("destroy", Gtk.main_quit)
+    outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    outer.set_border_width(18)
+    win.add(outer)
+
+    def label(s, *classes, **kw):
+        return ui.css(Gtk.Label(label=s, xalign=0, **kw), *classes)
+
+    def button(s, clicked, style="f-ghost"):
+        b = ui.css(Gtk.Button(label=s, valign=Gtk.Align.CENTER), style)
+        b.connect("clicked", lambda *_: clicked())
+        return b
+
+    head = Gtk.Box(spacing=10)
+    head.pack_start(label("Drives", "f-title"), True, True, 0)
+    head.pack_start(button("Disk Utility", lambda: tool("gnome-disks")), False, False, 0)
+    outer.pack_start(head, False, False, 0)
+    hint = label("Installers of Windows programs offer C:, which is a folder on Stoa's own drive. If that hasn't enough "
+                 "room, press Browse in the installer and choose another drive by its letter below.", "f-muted", wrap=True)
+    hint.set_no_show_all(True)
+    outer.pack_start(hint, False, False, 0)
+    sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+    outer.pack_start(sw, True, True, 0)
+    cards = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    sw.add(cards)
+
+    def say(head_text, text="", error=False):
+        d = Gtk.MessageDialog(transient_for=win, modal=True, text=head_text, secondary_text=text or None,
+                              message_type=Gtk.MessageType.ERROR if error else Gtk.MessageType.INFO,
+                              buttons=Gtk.ButtonsType.OK)
+        d.run()
+        d.destroy()
+
+    def in_background(work, then):
+        def go():
+            try:
+                res = work()
+            except Exception as e:  # noqa: BLE001
+                res = e
+            GLib.idle_add(lambda: then(res) and False)
+        threading.Thread(target=go, daemon=True).start()
+
+    def tool(program, *args):
+        """Open GNOME's program; fetch it first if it isn't there (an update brings it a little later)."""
+        if shutil.which(program):
+            ui.spawn(program, *args)
+            return
+        ui.CommandRunner(win, "Getting Disk Utility and Disk Space", ["pkexec", "/usr/lib/stoa/fpkg-helper", "extras"], compact=True,
+                         on_done=lambda _rc: shutil.which(program) and ui.spawn(program, *args))
+
+    def helper(op, args, done, failed=lambda: None):
+        """Something that needs the password."""
+        def ended(r):
+            if isinstance(r, Exception) or r.returncode:
+                failed()
+                out = "" if isinstance(r, Exception) else (r.stderr or r.stdout).strip()
+                if "authentication agent" in out:
+                    say("Stoa couldn't ask for your password", "Sign out and back in, then try again.", error=True)
+                elif isinstance(r, Exception) or r.returncode != 126:   # 126: the password window was closed
+                    say("That didn't work", out.splitlines()[-1] if out else str(r), error=True)
+            else:
+                done(r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "")
+            refresh()
+        in_background(lambda: subprocess.run(["pkexec", HELPER, op, *args], capture_output=True, text=True), ended)
+
+    def open_volume(v):
+        if v["mount"]:
+            ui.spawn("thunar", os.path.expanduser("~") if v["mount"] == "/" else v["mount"])
+            return
+
+        def ended(r):
+            if isinstance(r, Exception) or r.returncode:
+                out = "" if isinstance(r, Exception) else (r.stderr or r.stdout).strip()
+                if "not authorized" not in out.lower() and "dismissed" not in out.lower():
+                    say("That drive couldn't be opened", out.splitlines()[-1] if out else str(r), error=True)
+            else:
+                where = r.stdout.strip().rstrip(".").rpartition(" at ")[2]
+                if where:
+                    ui.spawn("thunar", where)
+            refresh()
+        in_background(lambda: subprocess.run(["udisksctl", "mount", "-b", v["path"]], capture_output=True, text=True), ended)
+
+    def eject(d):
+        def work():
+            for v in d["volumes"]:
+                if v["mount"]:
+                    r = subprocess.run(["udisksctl", "unmount", "-b", v["path"]], capture_output=True, text=True)
+                    if r.returncode:
+                        return r
+            return subprocess.run(["udisksctl", "power-off", "-b", d["path"]], capture_output=True, text=True)
+
+        def ended(r):
+            if isinstance(r, Exception) or r.returncode:
+                out = "" if isinstance(r, Exception) else (r.stderr or r.stdout).strip()
+                say("It's still in use", "Close the files and programs that use this drive, then try again."
+                    if "busy" in out else out, error=True)
+            else:
+                say("You can unplug it now")
+            refresh()
+        in_background(work, ended)
+
+    def games_folder(v, d):
+        def done(folder):
+            letter = {p: n for n, p in drives.drive_letters().items()}.get(folder, "").upper()
+            say(f"There's a Games folder on {title(v)} now",
+                (f"Windows installers find it as {letter}: when you press Browse. " if letter else "") +
+                f"For Steam, choose Settings, Storage, Add Drive there, and pick {folder}.")
+
+        def make(_where=""):
+            helper("drive-folder", [v["uuid"]], done)
+        if v["mount"].startswith("/mnt/") or d["removable"]:
+            make()
+        else:  # give it its lasting place first: otherwise it'd be somewhere else next time, and Steam wouldn't find its games
+            helper("mount-drive", [v["uuid"]], make)
+
+    def always_open(v):
+        helper("mount-drive", [v["uuid"]], lambda where: say(f"{title(v)} opens with Stoa from now on", f"It's at {where}."))
+
+    def erase(d, v=None):
+        """Ask for a name and what it's for. Then erase a volume, or set up a drive that has nothing on it yet."""
+        used = v is not None and bool(v["fs"])
+        word = "Erase" if used else "Set up"
+        dlg = Gtk.Dialog(title=f"{word} {title(v) if v else d['name']}", transient_for=win, modal=True)
+        ui.css(dlg, "f-dark")
+        dlg.set_default_size(460, -1)
+        dlg.set_resizable(False)
+        area = dlg.get_content_area()
+        area.set_border_width(18)
+        area.set_spacing(12)
+        form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        area.pack_start(form, True, True, 0)
+        form.pack_start(label(f"{word} {title(v) if v else d['name']}" + (f" ({human(v['bytes'])})" if v else ""),
+                              "f-title", wrap=True), False, False, 0)
+        if used:
+            lost = "Everything on it will be gone for good"
+            if v["used"] is not None:
+                lost += f": {human(v['used'])} of files" + (f", and the {v['os']} that's installed on it." if v["os"] else ".")
+            else:
+                lost += ". It isn't open now. If you aren't sure what's on it, press Cancel and open it first."
+            if v["os"]:
+                lost += (" If this PC doesn't start afterwards, choose the drive that Stoa is on as the first one to start from "
+                         "in the BIOS.")
+            form.pack_start(label(lost, "d-warn", wrap=True, max_width_chars=56), False, False, 0)
+        name = Gtk.Entry(max_length=16, activates_default=True)
+        keep = v["label"] if v and v["label"] and not v["os"] else ""
+        name.set_text(keep or ("USB drive" if d["usb"] else "Games"))
+        name.get_accessible().set_name("Name")
+        row = Gtk.Box(spacing=10)
+        row.pack_start(label("Name"), False, False, 0)
+        row.pack_start(name, True, True, 0)
+        form.pack_start(row, False, False, 0)
+        form.pack_start(label("What is it for?"), False, False, 0)
+        uses, group = {}, None
+        for fs in ("exfat", "ntfs", "ext4") if d["usb"] else ("ext4", "ntfs"):
+            if fs == "exfat" and not os.path.exists("/usr/sbin/mkfs.exfat"):
+                continue
+            group = Gtk.RadioButton.new_with_label_from_widget(group, USES[fs][0])
+            uses[fs] = group
+            both = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            both.pack_start(group, False, False, 0)
+            both.pack_start(label(USES[fs][1], "f-muted", margin_start=26), False, False, 0)
+            form.pack_start(both, False, False, 0)
+        always = Gtk.CheckButton(label="Open it every time Stoa starts", active=not d["removable"])
+        if not d["removable"]:
+            form.pack_start(always, False, False, 0)
+        sure = Gtk.CheckButton(label="I don't need anything that's on it")
+        if used:
+            form.pack_start(sure, False, False, 0)
+        busy = Gtk.Box(spacing=10)
+        spinner = Gtk.Spinner()
+        busy.pack_start(spinner, False, False, 0)
+        busy.pack_start(label("Erasing it…" if used else "Setting it up…"), False, False, 0)
+        busy.show_all()
+        busy.set_no_show_all(True)
+        busy.hide()
+        area.pack_start(busy, False, False, 0)
+        stop = ui.css(dlg.add_button("Cancel", Gtk.ResponseType.CANCEL), "f-ghost")
+        go = ui.css(dlg.add_button("Erase it" if used else "Set it up", Gtk.ResponseType.OK), "f-danger" if used else "f-primary")
+        dlg.set_default_response(Gtk.ResponseType.CANCEL if used else Gtk.ResponseType.OK)
+
+        def ready(*_):
+            go.set_sensitive(bool(name.get_text().strip()) and (sure.get_active() or not used))
+        for w, sig in ((name, "changed"), (sure, "toggled")):
+            w.connect(sig, ready)
+        ready()
+
+        def working(on):
+            state["working"] = on
+            for w in (form, stop, go):
+                w.set_sensitive(not on)
+            busy.set_visible(on)
+            (spinner.start if on else spinner.stop)()
+            if not on:
+                ready()
+
+        def answered(_dlg, answer):
+            if state["working"]:   # closing the window wouldn't stop it
+                dlg.stop_emission_by_name("response")
+                return
+            if answer != Gtk.ResponseType.OK:
+                dlg.destroy()
+                return
+            fs, called = next(k for k, b in uses.items() if b.get_active()), name.get_text().strip()
+
+            def done(where):
+                state["working"] = False
+                dlg.destroy()
+                if used:
+                    drives.forget_letter(v["uuid"])
+                letter = {p: n for n, p in drives.drive_letters().items()}.get(where, "").upper()
+                say(f"{called} is ready", (f"It's at {where}. " if where else "Press Open to use it.") +
+                    (f"Windows installers find it as {letter}: when you press Browse. " if letter else "") +
+                    (f"For Steam, choose Settings, Storage, Add Drive there, and pick {where}." if where and fs != "exfat" else ""))
+            working(True)
+            helper("format-drive", [v["path"] if v else d["path"], str(v["bytes"] if v else d["size"]),
+                                    v["uuid"] or "-" if v else "-", fs, called,
+                                    *(["--always"] if always.get_active() and not d["removable"] else [])],
+                   done, lambda: working(False))
+        dlg.connect("response", answered)
+        dlg.connect("delete-event", lambda *_: state["working"])
+        dlg.show_all()
+        (stop if used else name).grab_focus()
+
+    def menu(v, d):
+        m = Gtk.Menu()
+
+        def item(s, clicked):
+            i = Gtk.MenuItem(label=s)
+            i.connect("activate", lambda *_: clicked())
+            m.append(i)
+        own = v["mount"] == "/"
+        if v["mount"] and not own and not v["letter"] and v["fs"] in ("ext4", "btrfs", "xfs") and v["uuid"]:
+            item("Make a Games folder on it", lambda: games_folder(v, d))
+        if not own and v["uuid"] and v["fs"] in ("ntfs", "exfat", "ext4", "btrfs", "xfs") \
+                and not v["mount"].startswith("/mnt/") and not d["removable"]:
+            item("Open it every time Stoa starts", lambda: always_open(v))
+        if v["free"] is not None:
+            item("See what takes up the space", lambda: tool("baobab", v["mount"]))
+        item("Check it, or change its partitions", lambda: tool("gnome-disks", "--block-device", v["path"]))
+        if not own and not v["encrypted"]:
+            item("Erase and format it…" if v["fs"] else "Set it up…", lambda: erase(d, v))
+        m.show_all()
+        return m
+
+    def volume_row(v, d):
+        row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        top = Gtk.Box(spacing=8)
+        names = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        names.pack_start(label(title(v), "f-h2", ellipsize=3), False, False, 0)
+        names.pack_start(label(details(v), "f-muted", wrap=True), False, False, 0)
+        top.pack_start(names, True, True, 0)
+        if v["mount"] or v["fs"] and not v.get("locked"):
+            top.pack_start(button("Open", lambda: open_volume(v)), False, False, 0)
+        more = Gtk.MenuButton(label="More", popup=menu(v, d), valign=Gtk.Align.CENTER)
+        ui.css(more, "f-ghost")
+        more.get_accessible().set_name(f"More for {title(v)}")
+        top.pack_start(more, False, False, 0)
+        row.pack_start(top, False, False, 0)
+        if v["free"] is not None and v["size"]:
+            taken = min(1.0, max(0.0, 1 - v["free"] / v["size"]))
+            bar = ui.css(Gtk.ProgressBar(fraction=taken), "d-bar", *(["d-full"] if taken > 0.9 else []))
+            row.pack_start(bar, False, False, 0)
+            row.pack_start(label(f"{human(v['free'])} free of {human(v['size'])}", *(["d-warn"] if taken > 0.9 else [])),
+                           False, False, 0)
+        else:
+            row.pack_start(label(human(v["size"]), "f-muted"), False, False, 0)
+        return row
+
+    def card(d):
+        c = ui.css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14), "f-card")
+        top = Gtk.Box(spacing=12)
+        icon = Gtk.Image.new_from_icon_name(ICONS.get(d["kind"], "drive-harddisk"), Gtk.IconSize.DIALOG)
+        icon.set_pixel_size(40)
+        top.pack_start(icon, False, False, 0)
+        names = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, valign=Gtk.Align.CENTER)
+        names.pack_start(label(d["name"], "f-h2", ellipsize=3), False, False, 0)
+        words, bad = health_words(d["health"])
+        names.pack_start(label(f"{human(d['size'])} {d['kind']}" + (f" · {words}" if words else ""),
+                               "d-warn" if bad else "f-muted", wrap=True), False, False, 0)
+        top.pack_start(names, True, True, 0)
+        if d["usb"] and any(v["mount"] for v in d["volumes"]):
+            top.pack_start(button("Eject", lambda: eject(d)), False, False, 0)
+        c.pack_start(top, False, False, 0)
+        shown = [v for v in d["volumes"] if not v["system"]]
+        for v in shown:
+            c.pack_start(volume_row(v, d), False, False, 0)
+        small = len(d["volumes"]) - len(shown)
+        rest = []
+        if d["blank"]:
+            rest.append("Nothing is on this drive yet, and it isn't formatted.")
+        if d["unused"]:
+            rest.append(f"{human(d['unused'])} of this drive isn't used by anything.")
+        if small:
+            rest.append(f"Also {small} small part{'s' if small > 1 else ''} that this PC needs to start.")
+        if rest:
+            line = Gtk.Box(spacing=8)
+            line.pack_start(label(" ".join(rest), "f-muted", wrap=True), True, True, 0)
+            if d["blank"] or d["unused"]:
+                line.pack_start(button("Set it up", lambda: erase(d) if d["blank"] else
+                                       tool("gnome-disks", "--block-device", d["path"])), False, False, 0)
+            c.pack_start(line, False, False, 0)
+        return c
+
+    state = {"busy": False, "again": False, "shown": None, "working": False}
+
+    def show(found):
+        state["busy"] = False
+        if isinstance(found, Exception):
+            found = []
+        # Keep the window as it is while nothing has changed: a menu may be open.
+        brief = [(d["path"], [(v["path"], v["mount"], v["fs"], v["label"], v["letter"], (v["free"] or 0) >> 27)
+                              for v in d["volumes"]], d["health"].get("temperature")) for d in found]
+        if brief != state["shown"]:
+            state["shown"] = brief
+            hint.set_visible(any(v["letter"] not in ("", "C") for d in found for v in d["volumes"]))
+            for c in cards.get_children():
+                cards.remove(c)
+                c.destroy()
+            for d in found:
+                cards.pack_start(card(d), False, False, 0)
+            if not found:
+                cards.pack_start(label("Stoa couldn't read the list of drives.", "f-muted"), False, False, 0)
+            cards.show_all()
+        if state["again"]:
+            state["again"] = False
+            refresh()
+
+    def refresh(*_):
+        if state["busy"]:
+            state["again"] = True
+            return
+        state["busy"] = True
+        in_background(drives.drives, show)
+
+    monitor = Gio.VolumeMonitor.get()
+    for sig in ("mount-added", "mount-removed", "volume-added", "volume-removed", "drive-connected", "drive-disconnected"):
+        monitor.connect(sig, refresh)
+    win.connect("focus-in-event", lambda *_: refresh() and False)
+    GLib.timeout_add_seconds(15, lambda: (refresh(), True)[1])
+    refresh()
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

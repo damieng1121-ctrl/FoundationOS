@@ -23,6 +23,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import GdkPixbuf, GLib, Gtk  # noqa: E402
 
+import drives  # noqa: E402
 import stoa_ui as ui  # noqa: E402
 import winapps  # noqa: E402
 
@@ -161,6 +162,7 @@ class WindowsFile:
             choices.pack_start(r, False, False, 0)
         box.pack_start(choices, False, False, 0)
         self.note = text(box, "", "f-muted")
+        self.room = text(box, "", "f-muted")
         self.second = button("", self.do_second)
         self.main = button("", self.do_main, "f-primary")
         buttons(box, button("Cancel", self.win.destroy), self.main, self.second)
@@ -190,6 +192,7 @@ class WindowsFile:
             self.main.set_label("Install")
             self.second.set_label("Just run it")
             self.second.set_visible(not self.path.lower().endswith(".msi"))
+            self.room.set_text(drives.room_note(winapps.HOME))
         else:
             self.what.set_text("This program needs no installing: you can open it right away. If you'll use it more "
                                "often, add it to your Stoa menu. It stays where it is now.")
@@ -207,6 +210,7 @@ class WindowsFile:
             lines.append(download_note())
         self.note.set_text(" ".join(filter(None, lines)))
         self.note.set_visible(any(lines))
+        self.room.set_visible(bool(self.info["installer"] and self.room.get_text()))
 
     def do_main(self):
         if self.info["installer"]:
@@ -365,6 +369,8 @@ def remove_window(app_id):
     win, box = window("Uninstall", 500)
     header(box, programs[0].get("saved_icon") if programs else "wine", f"Uninstall {name}?")
     also = Gtk.CheckButton(label="Also delete its saved games and settings")
+    away = winapps.folders_elsewhere(rec)
+    files = Gtk.CheckButton()
     if rec.get("in_place"):
         text(box, "This takes it out of your Stoa menu. The program itself stays where it is:\n"
                   + (programs[0]["exe"] if programs else rec["bottle"]))
@@ -375,10 +381,16 @@ def remove_window(app_id):
         box.pack_start(also, False, False, 0)
         text(box, "Otherwise Stoa keeps them, in case you install it again. Your documents and pictures stay either "
                   "way.", "f-muted")
+        if away:
+            size = sum(folder_size(d) for d in away) / 1e9
+            files.add(Gtk.Label(label=f"Also delete {' and '.join(away)}, with everything in it ({max(size, 0.1):.1f} GB)",
+                                wrap=True, xalign=0, max_width_chars=50))
+            box.pack_start(files, False, False, 0)
 
     def go():
         dlg = ui.CommandRunner(win, f"Uninstalling {name}", [
-            "fpkg", "remove", *(["--delete-data"] if also.get_active() else []), app_id], compact=True,
+            "fpkg", "remove", *(["--delete-data"] if also.get_active() else []),
+            *(["--delete-files"] if files.get_active() else []), app_id], compact=True,
             on_done=lambda rc: dlg.status.set_text(f"{name} couldn't be uninstalled") if rc else win.destroy())
 
     buttons(box, button("Cancel", win.destroy), button("Uninstall", go, "f-danger"))

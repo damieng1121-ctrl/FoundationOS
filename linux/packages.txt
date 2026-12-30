@@ -151,6 +151,10 @@ gir1.2-vte-2.91
 thunar
 thunar-archive-plugin
 gvfs-backends
+# Drives: partitions and checking (Disk Utility), what takes up the space (Disk Space), and exFAT for USB sticks
+gnome-disk-utility
+baobab
+exfatprogs
 engrampa
 mousepad
 ristretto

@@ -18,7 +18,9 @@ APT = ["apt-get", "-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Op
        "-o", "DPkg::Lock::Timeout=300"]   # wait while something else is installing, rather than fail
 # Packages that this version makes use of and older installations don't have. They aren't dependencies of stoa-desktop,
 # because an update must never fail just because one of them can't be downloaded at that moment.
-EXTRAS = ["gir1.2-vte-2.91"]   # draws the text in stoa-terminal, which opens foot without it
+EXTRAS = ["gir1.2-vte-2.91",   # draws the text in stoa-terminal, which opens foot without it
+          "gnome-disk-utility", "baobab",   # stoa-drives opens these: partitions and checking, what takes up space
+          "exfatprogs"]   # formats USB sticks for every PC, TV and console
 
 
 def sh(cmd):
@@ -40,7 +42,9 @@ def extras():
     for step in range(2):
         missing = [p for p in EXTRAS if "install ok installed" not in subprocess.run(
             ["dpkg-query", "-W", "-f=${Status}", p], env=ENV, capture_output=True, text=True).stdout]
-        if missing and subprocess.run(APT + ["install", *missing], env=ENV).returncode and step == 0:
+        if missing and subprocess.run(APT + ["install", *missing], env=ENV).returncode == 0:
+            subprocess.run(["/usr/lib/stoa/app-names"])   # their names in the Stoa menu
+        elif missing and step == 0:
             subprocess.run(["apt-get", "update"], env=ENV)   # a new installation doesn't know its packages yet
 
 
@@ -231,7 +235,11 @@ def mount_drive(uuid):
     else:
         name = re.sub(r"[^A-Za-z0-9_.-]+", "-", info.get("label") or "").strip("-.") or f"drive-{uuid[:8].lower()}"
         mp, n = f"/mnt/{name}", 2
-        while os.path.exists(mp) and (os.path.ismount(mp) or os.listdir(mp)):
+        here = info.get("mountpoint") or ""
+        if re.fullmatch(r"/mnt/[A-Za-z0-9_.-]+", here):
+            mp, info["mountpoint"] = here, None   # it's open in a lasting place already: only make it so for next time
+        while mp != here and os.path.exists(mp) and (os.path.ismount(mp) or os.listdir(mp)) or \
+                re.search(rf"^[^#\s]+\s+{re.escape(mp)}\s", fstab, re.M):   # another drive's place, plugged in or not
             mp, n = f"/mnt/{name}-{n}", n + 1
         kind, opts = DRIVE_FS[fs]
         opts = opts.replace("@UID@", str(uid)).replace("@GID@", str(gid))
@@ -255,6 +263,171 @@ def mount_drive(uuid):
             print(mp)
             sys.exit((r.stderr or "The drive couldn't be opened.").strip())
     print(mp)
+
+
+def drive_folder(uuid):
+    """Make a Games folder for the person who asks on an opened Linux drive whose top level belongs to the system, such
+    as the drive of an earlier installation. Prints where it is."""
+    dev = _dev_for(uuid)
+    if not dev:
+        sys.exit("That drive isn't connected.")
+    r = subprocess.run(["findmnt", "-n", "-r", "-o", "TARGET,FSTYPE,FSROOT", "--source", dev], capture_output=True, text=True,
+                       env=ENV).stdout
+    places = [line.split(" ") for line in r.splitlines()]
+    mounts = [p[0] for p in places if len(p) == 3 and p[1] in ("ext4", "btrfs", "xfs") and p[2] == "/"
+              and re.fullmatch(r"/(mnt|media/[^/\\]+|run/media/[^/\\]+)/[^/\\]+", p[0])]
+    if not mounts:
+        sys.exit("Open that drive first.")
+    mounts.sort(key=lambda p: not p.startswith("/mnt/"))  # its lasting place, if it's open twice
+    uid = int(os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID") or 1000)
+    gid = pwd.getpwuid(uid).pw_gid
+    top = os.open(mounts[0], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            os.mkdir("Games", 0o755, dir_fd=top)
+        except FileExistsError:
+            pass
+        # Whoever put something else there under this name doesn't get to choose what is handed over.
+        games = os.open("Games", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=top)
+        try:
+            if os.fstat(games).st_uid != uid and os.listdir(games):
+                sys.exit("There's a Games folder on that drive already, and it belongs to someone else.")
+            os.fchown(games, uid, gid)
+        finally:
+            os.close(games)
+    except OSError as e:
+        sys.exit(f"The folder couldn't be made: {e.strerror}.")
+    finally:
+        os.close(top)
+    print(os.path.join(mounts[0], "Games"))
+
+
+# What a drive can be erased for: its type in a GPT and in an MBR partition table, and how long its name may be
+FORMATS = {"ext4": ("0fc63daf-8483-4772-8e79-3d69d8477de4", "0x83", 16),
+           "ntfs": ("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", "0x07", 32),
+           "exfat": ("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", "0x07", 11)}
+
+
+def _disk_of(dev):
+    """The whole drive ("/dev/sda") that a partition ("/dev/sda3") is on."""
+    out = subprocess.run(["lsblk", "-n", "-s", "-o", "PATH,TYPE", "-r", dev], capture_output=True, text=True, env=ENV).stdout
+    return next((line.split(" ")[0] for line in out.splitlines() if line.endswith(" disk")), None)
+
+
+def _started_from():
+    """The drive that this PC's firmware started, or None if it doesn't say (BIOS mode). The menu that offers Stoa can be on
+    another drive than Stoa itself: that of an earlier installation."""
+    if not os.path.isdir("/sys/firmware/efi"):
+        return None
+    out = subprocess.run(["efibootmgr", "-v"], capture_output=True, text=True, env=ENV).stdout
+    now = re.search(r"^BootCurrent: (\w+)", out, re.M)
+    m = now and re.search(rf"^Boot{now[1]}\*?\s.*?HD\(\d+,GPT,([0-9A-Fa-f-]{{36}})", out, re.M)
+    part = os.path.realpath(f"/dev/disk/by-partuuid/{m[1].lower()}") if m else ""
+    return _disk_of(part) if os.path.exists(part) else None
+
+
+def format_drive(dev, size, uuid, fs, name, always=False):
+    """Erase what's on a volume, or set up a drive with nothing on it (UUID "-"). SIZE and UUID are those that the person
+    was shown: if the drive at DEV isn't that one any more, nothing happens. Prints where it's open afterwards."""
+    import tempfile
+
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+    if not re.fullmatch(r"/dev/[A-Za-z0-9/_-]{2,60}", dev) or not size.isdigit() or fs not in FORMATS \
+            or not re.fullmatch(r"-|[0-9A-Fa-f-]{4,40}", uuid):
+        sys.exit("invalid drive")
+    name = re.sub(r'[\x00-\x1f/\\:*?"<>|]', "", name).strip()[:FORMATS[fs][2]]
+    if fs == "ext4":
+        name = name.encode()[:16].decode(errors="ignore")
+    bus, disks = Gio.bus_get_sync(Gio.BusType.SYSTEM), "org.freedesktop.UDisks2"
+
+    def call(path, iface, method, args=None, reply=None):
+        return bus.call_sync(disks, path, iface, method, args, GLib.VariantType(reply) if reply else None,
+                             Gio.DBusCallFlags.NONE, 3600 * 1000).unpack()
+
+    def everything():
+        return call("/org/freedesktop/UDisks2", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", None,
+                    "(a{oa{sa{sv}}})")[0]
+
+    def part(o, interface):
+        return o.get(f"{disks}.{interface}") or {}
+
+    def text(b):
+        return bytes(b).rstrip(b"\0").decode(errors="replace")
+
+    objects = everything()
+    path = next((p for p, o in objects.items() if text(part(o, "Block").get("Device") or b"") == dev), None)
+    block = part(objects.get(path) or {}, "Block")
+    if not block or block.get("Size") != int(size) or (block.get("IdUUID") or "-").lower() != uuid.lower():
+        sys.exit("That drive has changed in the meantime. Look at the list again.")
+    if block.get("ReadOnly"):
+        sys.exit("That drive is write-protected.")
+    # Everything on it: its partitions, and what's inside encrypted ones
+    family = [path, *(p for p, o in objects.items() if part(o, "Partition").get("Table") == path)]
+    family += [p for p, o in objects.items() if part(o, "Block").get("CryptoBackingDevice") in family]
+    places = [text(m) for p in family for m in part(objects[p], "Filesystem").get("MountPoints") or []]
+    if any(not m.startswith(("/mnt/", "/media/", "/run/media/")) for m in places) or \
+            any(part(objects[p], "Swapspace").get("Active") for p in family):
+        sys.exit("That's one of Stoa's own drives.")
+    whole = f"{disks}.Partition" not in objects[path]
+    blank = whole and uuid == "-"
+    if blank and (len(family) > 1 or block.get("IdUsage")):
+        sys.exit("That drive isn't empty.")
+    own = subprocess.run(["findmnt", "-n", "-o", "SOURCE", "--target", "/boot"], capture_output=True, text=True,
+                         env=ENV).stdout.strip()
+    if not blank and _started_from() == _disk_of(dev) != _disk_of(own):
+        sys.exit("This PC still starts through that drive, so it wouldn't start any more without it. In the BIOS, choose "
+                 "the drive that Stoa is on as the first one to start from. Restart, then try again.")
+    for m in places:
+        if subprocess.run(["umount", m], env=ENV, capture_output=True).returncode:
+            sys.exit("Something on it is still in use, so nothing was erased. Close the windows, files and programs that "
+                     "use it, then try again.")
+    fresh = {"label": GLib.Variant("s", name), "tear-down": GLib.Variant("b", True)}
+    try:
+        if blank:
+            usb = part(objects.get(block.get("Drive")) or {}, "Drive").get("ConnectionBus") == "usb"
+            table = "dos" if usb and int(size) < 2**41 else "gpt"   # older TVs and consoles only know the first kind
+            call(path, disks + ".Block", "Format", GLib.Variant("(sa{sv})", (table, {})))
+            path = call(path, disks + ".PartitionTable", "CreatePartitionAndFormat", GLib.Variant(
+                "(ttssa{sv}sa{sv})", (2**20, 0, FORMATS[fs][table == "dos"], "", {}, fs, fresh)), "(o)")[0]
+        else:
+            if not whole:
+                fresh["update-partition-type"] = GLib.Variant("b", True)
+            call(path, disks + ".Block", "Format", GLib.Variant("(sa{sv})", (fs, fresh)))
+    except GLib.Error as e:
+        Gio.DBusError.strip_remote_error(e)
+        sys.exit(f"That failed: {e.message.strip()}")
+    block = part(everything().get(path) or {}, "Block")
+    dev, new = text(block.get("Device") or b""), block.get("IdUUID") or ""
+    for m in places:   # the empty folder that it was opened at
+        if m.startswith("/mnt/"):
+            try:
+                os.rmdir(m)
+            except OSError:
+                pass
+    with open("/etc/fstab") as f:   # the service took its line out, but not the remark above it
+        fstab = f.read()
+    tidy = re.sub(r"^# .*: opened at start-up by Stoa\n(?!UUID=)", "", fstab, flags=re.M)
+    if tidy != fstab:
+        with open("/etc/fstab.new", "w") as f:
+            f.write(tidy)
+        os.replace("/etc/fstab.new", "/etc/fstab")
+    subprocess.run(["systemctl", "daemon-reload"], env=ENV, capture_output=True)
+    if fs == "ext4":   # it belongs to the person, not to the system
+        uid = int(os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID") or 1000)
+        subprocess.run(["tune2fs", "-m", "0", dev], env=ENV, capture_output=True)   # no 5% kept back for the system
+        spot = tempfile.mkdtemp(prefix="stoa-drive-", dir="/run")
+        if subprocess.run(["mount", "-t", "ext4", "-o", "nosuid,nodev,x-gvfs-hide", dev, spot], env=ENV).returncode == 0:
+            os.chown(spot, uid, pwd.getpwuid(uid).pw_gid)
+            subprocess.run(["umount", spot], env=ENV)
+        os.rmdir(spot)
+    with open("/boot/grub/grub.cfg", errors="replace") if os.path.exists("/boot/grub/grub.cfg") else open(os.devnull) as f:
+        if uuid != "-" and uuid in f.read():   # the start-up menu still offers what was on it
+            subprocess.run(["systemd-run", "--no-block", "--quiet", "/usr/sbin/update-grub"], env=ENV, capture_output=True)
+    if always and new:
+        subprocess.run(["udevadm", "settle", "-t", "10"], env=ENV)
+        mount_drive(new)
 
 
 def _dev_for(uuid):
@@ -490,6 +663,10 @@ def main():
         sh(["systemctl", "reboot"])
     elif op == "mount-drive" and args:
         mount_drive(args[0])
+    elif op == "drive-folder" and args:
+        drive_folder(args[0])
+    elif op == "format-drive" and len(args) >= 5:
+        format_drive(*args[:5], always="--always" in args[5:])
     elif op == "edition" and args:
         apply_edition(args[0], chroot="--chroot" in args)
     elif op == "os-update":

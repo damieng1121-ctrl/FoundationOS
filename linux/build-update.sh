@@ -69,7 +69,7 @@ python3 -m pip install --quiet --no-cache-dir --disable-pip-version-check \
   "anthropic==2.8.0" "openai==3.55.0"
 find "$STAGE/usr/lib/stoa/vendor" -name "__pycache__" -prune -exec rm -rf {} +
 
-chmod 0755 "$STAGE"/usr/bin/fpkg "$STAGE"/usr/bin/stoa-* "$STAGE"/usr/lib/stoa/fpkg-helper \
+chmod 0755 "$STAGE"/usr/bin/fpkg "$STAGE"/usr/bin/stoa-* "$STAGE"/usr/lib/stoa/fpkg-helper "$STAGE"/usr/lib/stoa/drives-helper \
   "$STAGE"/usr/lib/stoa/install-bootloader-pkg "$STAGE"/usr/lib/stoa/select-session \
   "$STAGE"/usr/lib/stoa/app-names "$STAGE"/usr/lib/stoa/fix-wine "$STAGE"/usr/lib/stoa/security-helper "$STAGE"/usr/lib/stoa/users-helper "$STAGE"/usr/lib/stoa/dualboot-check
 [[ -d "$STAGE/etc/sudoers.d" ]] && find "$STAGE/etc/sudoers.d" -type f -exec chmod 0440 {} +

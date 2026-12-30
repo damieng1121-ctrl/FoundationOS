@@ -131,6 +131,11 @@ drive or backup. Windows is opened read-only and never changed. Saved browser pa
 to the browser; Wi-Fi passwords can't be read from Windows.
 - Terminal: Ctrl+Alt+T, or open_app "Terminal". Right-click has Copy, Paste and Open link; Ctrl+V pastes too. Ctrl+C \
 copies when text is selected, and otherwise stops the running command.
+- Drives (disk utility): open_app "Drives" shows every drive, how full it is and its health, opens and ejects them, \
+and has a menu per drive to see what takes up the space, check, format or partition it (open_app "Disk Utility" is \
+GNOME Disks), open it at every start-up, or make a Games folder on it. Windows programs see the PC's other drives as \
+D:, E: and so on; C: is a folder on Stoa's own drive, so its free space is that drive's. When a Windows installer \
+says there isn't enough room, choose another letter with Browse.
 - Task Manager: open_app "Task Manager" to see what's running, end frozen apps, watch CPU, memory, disk, \
 network and graphics use, choose start-up apps, or see every part inside the PC (About this PC). Ctrl+Shift+Esc \
 opens it too. get_system_info includes the full hardware list (CPU, graphics card, memory sticks, drives, USB).
