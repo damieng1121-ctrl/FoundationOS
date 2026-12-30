@@ -122,7 +122,7 @@ def find_app(name):
 
 # ------------------------------------------------------------------- privileges
 
-def root_helper(*args):
+def root_helper(*args, check=True):
     """Run the privileged helper (apt, repos, .deb installs) via sudo or polkit."""
     if os.geteuid() == 0:
         cmd = [HELPER, *args]
@@ -132,7 +132,7 @@ def root_helper(*args):
         cmd = ["pkexec", HELPER, *args]
     else:
         cmd = ["sudo", HELPER, *args]
-    return run(cmd)
+    return run(cmd, check=check)
 
 
 # -------------------------------------------------------------- desktop entries
@@ -693,7 +693,9 @@ def check_bundle_updates():
 
 
 def update(args):
-    say("Updating Stoa and system packages")
+    say("Updating Stoa")
+    root_helper("os-update", check=False)
+    say("Updating system packages")
     root_helper("upgrade")
     if have("flatpak"):
         say("Updating Flatpak apps")
