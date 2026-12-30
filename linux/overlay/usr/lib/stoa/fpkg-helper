@@ -145,16 +145,24 @@ def nvidia_for_running_kernel():
     sh(["update-initramfs", "-u", "-k", release])
     with open("/var/run/reboot-required", "w") as f:
         f.write("*** System restart required ***\n")
-    flatpak_gl()
+    r = subprocess.run(["modinfo", "-k", release, "-F", "version", "nvidia"], env=ENV, capture_output=True, text=True)
+    flatpak_gl(r.stdout.strip())
     print("NVIDIA driver ready - restart the PC to use the graphics card.", flush=True)
 
 
-def flatpak_gl():
+def flatpak_gl(version=None):
     """Flatpak apps (Steam, Discord, OBS...) need NVIDIA's matching graphics add-on, or they crash or can't use the
-    card. Flatpak picks the right one for the installed driver when it updates."""
-    if os.path.exists("/usr/bin/flatpak"):
-        print("Getting the NVIDIA add-on for Flatpak apps (Steam)...", flush=True)
-        subprocess.run(["flatpak", "update", "--system", "-y", "--noninteractive"], env=ENV)
+    card. This is for apps that are there for everyone on the PC. Stoa installs them for each person, and Stoa Doctor
+    gets the add-on for those. version: a driver that starts with the next restart, so Flatpak can't see it yet."""
+    if not os.path.exists("/usr/bin/flatpak"):
+        return
+    r = subprocess.run(["flatpak", "list", "--system", "--app", "--columns=application"], env=ENV,
+                       capture_output=True, text=True)
+    if not r.stdout.strip():
+        return
+    print("Getting the NVIDIA add-on for Flatpak apps...", flush=True)
+    env = dict(ENV, FLATPAK_GL_DRIVERS=f"nvidia-{version.replace('.', '-')}:default:host") if version else ENV
+    subprocess.run(["flatpak", "update", "--system", "-y", "--noninteractive"], env=env)
 
 
 # Drives Stoa can open at start-up: (filesystem type to mount with, options). @UID@/@GID@ = the person asking.

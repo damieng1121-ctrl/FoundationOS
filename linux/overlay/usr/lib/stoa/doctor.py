@@ -308,21 +308,27 @@ def check_graphics_engine():
     return None
 
 
+def _flatpaks(*options):
+    return _run("flatpak", "list", "--columns=application", *options)[1].split()
+
+
+def _missing_nvidia_addons():
+    """Flatpak apps (Steam, Discord, OBS...) bring their own graphics drivers, except NVIDIA's: that's an add-on, which
+    has to match the driver that's running exactly. The ones apps on this PC need and don't have."""
+    ver = _nvidia_driver()
+    if not ver or not shutil.which("flatpak") or not _flatpaks("--app"):
+        return []
+    have = _flatpaks("--runtime")
+    want = ["org.freedesktop.Platform.GL.nvidia-" + ver.replace(".", "-")]
+    if "org.freedesktop.Platform.GL32.default" in have:  # an app with 32-bit graphics, for older games: Steam, Lutris
+        want.append("org.freedesktop.Platform.GL32.nvidia-" + ver.replace(".", "-"))
+    return [a for a in want if a not in have]
+
+
 def check_flatpak_gl():
     """NVIDIA driver loaded but Flatpak apps lack its matching add-on: Steam crashes or can't use the card."""
-    ver = ""
-    try:
-        ver = open("/sys/module/nvidia/version").read().strip()
-    except OSError:
-        return None
-    if not ver or not shutil.which("flatpak"):
-        return None
-    apps = _run("flatpak", "list", "--app", "--columns=application")[1]
-    if not apps.strip():
-        return None
-    want = "org.freedesktop.Platform.GL.nvidia-" + ver.replace(".", "-")
-    runtimes = _run("flatpak", "list", "--runtime", "--columns=application")[1]
-    if want in runtimes:
+    ver = _nvidia_driver()
+    if not _missing_nvidia_addons():
         return None
     return Issue("flatpak-gl", "Steam and other apps can't use the NVIDIA card yet",
                  f"Apps from Flathub (Steam, Discord, OBS) need the add-on that matches your NVIDIA driver "
@@ -415,6 +421,31 @@ def _root(*args):
     return rc == 0, (out + err).strip()[-400:]
 
 
+def get_nvidia_addons(background=False):
+    """Get the missing add-ons. Stoa installs apps for each person, so this does too, without a password. Afterwards
+    the ones for older drivers go: they take up 1.7 GB each. -> (ok, message)"""
+    ver = _nvidia_driver()
+    if not ver:
+        return False, "NVIDIA's driver isn't running."
+    missing = _missing_nvidia_addons()
+    if missing and not _flatpaks("--user", "--app"):  # only apps that are there for everyone on the PC
+        return _root("flatpak-gl")
+    gently = ["nice", "-n", "19", "ionice", "-c", "3"] if background else []
+    gently += ["env", "LC_ALL=C.UTF-8"]  # for its messages below
+    for addon in missing:
+        rc, out, err = _run(*gently, "flatpak", "install", "--user", "-y", "--noninteractive", "flathub", addon,
+                            timeout=3 * 3600)
+        if rc != 0:
+            why = (out + err).strip()[-400:]
+            return False, ("Flathub doesn't have the add-on for this driver yet. Stoa keeps trying."
+                           if "Nothing matches" in why or "No remote refs found" in why else why)
+    current = "nvidia-" + ver.replace(".", "-")
+    for addon in _flatpaks("--user", "--runtime"):
+        if re.match(r"org\.freedesktop\.Platform\.GL(32)?\.nvidia-", addon) and not addon.endswith(current):
+            _run("flatpak", "uninstall", "--user", "-y", "--noninteractive", addon, timeout=600)
+    return True, ""
+
+
 def fix(issue_id):
     """-> (ok, message)"""
     import sessionenv
@@ -462,8 +493,8 @@ def fix(issue_id):
         subprocess.Popen(["stoa-taskmgr"], start_new_session=True)
         return True, "Task Manager is open, sorted by what's using the most."
     if issue_id == "flatpak-gl":
-        ok, msg = _root("flatpak-gl")
-        return ok, "Done - restart Steam (or the PC)." if ok else f"That didn't work: {msg}"
+        ok, msg = get_nvidia_addons()
+        return ok, "Done - close Steam completely and open it again." if ok else f"That didn't work: {msg}"
     if issue_id == "graphics":
         ok, msg = _root("drivers")
         if ok:
@@ -499,6 +530,47 @@ def _load_state():
         return {}
 
 
+def _can_download():
+    """Online, and not on a phone's hotspot or another connection where data may cost money."""
+    if _run("nmcli", "networking", "connectivity")[1].strip() != "full":
+        return False
+    rc, out, _ = _run("busctl", "get-property", "org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager",
+                      "org.freedesktop.NetworkManager", "Metered")
+    return rc == 0 and out.split()[-1:] not in (["1"], ["3"])  # NetworkManager's "yes" and "probably"
+
+
+def _notify(title, text, icon="dialog-information"):
+    if shutil.which("notify-send"):
+        subprocess.Popen(["notify-send", "-a", "Stoa", "-i", icon, title, text], start_new_session=True)
+
+
+def _nvidia_addons_by_themselves(state):
+    """After NVIDIA's driver was installed or updated, get the matching add-ons before anyone misses them (640 MB). If
+    that fails, wait 3 hours. (Apps that are there for everyone need a password: Health offers those.)"""
+    if time.time() - state.get("addons-tried", 0) < 3 * 3600 or not _missing_nvidia_addons():
+        return
+    if not _flatpaks("--user", "--app") or not _can_download():
+        return
+    state["addons-tried"] = time.time()
+    _notify("Getting your apps ready for the NVIDIA driver", "Steam and other apps can use your graphics card in a few "
+            "minutes. Stoa tells you when it's done.")
+    ok, msg = get_nvidia_addons(background=True)
+    if ok:
+        _notify("Your apps can use the NVIDIA card now", "If Steam is open, close it completely and open it again.")
+    else:
+        print(f"stoa-doctor: NVIDIA add-ons: {msg}")
+
+
+def _quiet():
+    return os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "stoa-gamemode"))
+
+
+def _save_state(state):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE, "w") as f:
+        json.dump(state, f)
+
+
 def watch(interval=600):
     """Check every 10 minutes; tell the person once a day about each new problem (not during Game Mode)."""
     try:
@@ -507,11 +579,16 @@ def watch(interval=600):
                 return  # trying Stoa from a USB stick: its "drive" is memory, and there's nothing to look after yet
     except OSError:
         pass
-    time.sleep(120)
+    time.sleep(30)
+    if not _quiet():  # soon: someone who has just installed the driver may well open Steam first
+        state = _load_state()
+        _nvidia_addons_by_themselves(state)
+        _save_state(state)
+    time.sleep(90)
     while True:
-        quiet = os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "stoa-gamemode"))
-        if not quiet:
+        if not _quiet():
             state = _load_state()
+            _nvidia_addons_by_themselves(state)
             for _name, issue in run_checks():
                 if not issue or issue["severity"] == "tip" or time.time() - state.get(issue["id"], 0) < 86400:
                     continue
@@ -532,6 +609,5 @@ def watch(interval=600):
                                      start_new_session=True)
             except Exception:  # noqa: BLE001
                 pass
-            os.makedirs(os.path.dirname(STATE), exist_ok=True)
-            json.dump(state, open(STATE, "w"))
+            _save_state(state)
         time.sleep(interval)
