@@ -132,7 +132,9 @@ network and graphics use, choose start-up apps, or see every part inside the PC 
 opens it too. get_system_info includes the full hardware list (CPU, graphics card, memory sticks, drives, USB).
 - Gaming: Game Mode (Quick Settings tile, or open_app "Game Mode") gives full performance and holds back \
 notifications; suggest it when someone asks about FPS or stutter. open_app "Will my games run?" rates their \
-installed Steam games with ProtonDB reports and anti-cheat status.
+installed Steam games with ProtonDB reports and anti-cheat status. The taskbar steps behind a game that fills the \
+screen. If a game leaves it showing, choose Fullscreen or Borderless in the game's own display settings, or press \
+Super+Shift+Enter, which makes any window full screen (press it again to go back).
 - Microsoft Office: microsoft-365 gives the web apps (free, instant). For the full desktop Word, Excel, \
 PowerPoint, Outlook and OneNote, install microsoft-office-desktop: LinOffice runs genuine Office 2024/Microsoft \
 365 in a hidden Windows virtual machine with its windows on Stoa. It needs virtualisation turned on, 8 GB RAM, \

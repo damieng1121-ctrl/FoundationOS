@@ -43,11 +43,14 @@ another computer, with names and a look of its own:
 - **Desktop** with Computer, Documents, Bin, Stoa Store and your Desktop folder; right-click for
   New folder / New text document / Display settings / Personalise.
 - **Taskbar**: Start and Search on the left, pinned and running apps in the centre (click to switch or minimise,
-  middle-click for a new window, right-click to pin or close), Quick Settings and the clock on the right.
+  middle-click for a new window, right-click to pin or close), Quick Settings and the clock on the right. It steps
+  behind games and videos that fill the screen; opening the Stoa menu (Super+Space) brings it back.
 - **Stoa menu** (the emblem button): search, pinned apps, All apps A–Z, Recommended (recent files), account and power.
 - **Quick Settings**: Wi-Fi with network picker, Bluetooth, Airplane mode, volume, brightness, battery.
 - **Plain names**: Files, Text Editor, Image Viewer, Document Viewer, System Monitor, Terminal.
-- `stoa-toplevels` (Rust, `shell/toplevels/`) feeds the bar the list of open windows.
+- `stoa-toplevels` (Rust, `shell/toplevels/`) feeds the bar the list of open windows, and says when one fills the
+  screen. labwc 0.7 (the standard engine) doesn't report windows that open in full screen, and some games never ask for
+  it, so the helper also looks at the window's size (X11) and at the edge of the screen (Wayland).
 
 *Super* is the key with the logo, between Ctrl and Alt.
 
@@ -63,6 +66,7 @@ another computer, with names and a look of its own:
 | Ctrl+Shift+Esc | System Monitor |
 | Super+Shift+S / Print | Screenshot (area / full) |
 | Super+←/→/↑/↓ | Snap left/right, maximise, minimise |
+| Super+Shift+Enter | Full screen on/off, for any window |
 | Alt+Tab, Alt+F4 | Switch / close windows |
 
 ## Stoa AI
