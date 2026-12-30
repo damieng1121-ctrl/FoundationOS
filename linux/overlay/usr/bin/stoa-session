@@ -68,6 +68,28 @@ elif ! ls /dev/dri/renderD* >/dev/null 2>&1; then
   export WLR_RENDERER=pixman
 fi
 
+# Type with the keyboard layout chosen in the installer, as on the login screen: labwc itself always starts with the US
+# one. (A layout in ~/.config/labwc/environment still wins.) Only one this PC has, as labwc can stop if it can't load it.
+keyboard() { sed -n "s/^ *XKB$1=//p" "${STOA_KEYBOARD:-/etc/default/keyboard}" 2>/dev/null | tail -n 1 | tr -d "\"' "; }
+have_layout() {  # have_layout LAYOUTS VARIANTS: lists with commas, the first variant belongs to the first layout...
+  [ -n "$1" ] || return 1
+  left="$2,"
+  for layout in $(echo "$1" | tr ',' ' '); do
+    variant="${left%%,*}"
+    left="${left#*,}"
+    [ -f "/usr/share/X11/xkb/symbols/$layout" ] || return 1
+    [ -z "$variant" ] || grep -q "xkb_symbols *\"$variant\"" "/usr/share/X11/xkb/symbols/$layout" || return 1
+  done
+}
+if [ -z "$XKB_DEFAULT_LAYOUT" ] && have_layout "$(keyboard LAYOUT)" "$(keyboard VARIANT)"; then
+  XKB_DEFAULT_LAYOUT="$(keyboard LAYOUT)"
+  XKB_DEFAULT_VARIANT="$(keyboard VARIANT)"
+  XKB_DEFAULT_MODEL="$(keyboard MODEL)"
+  XKB_DEFAULT_OPTIONS="$(keyboard OPTIONS)"
+  export XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT XKB_DEFAULT_MODEL XKB_DEFAULT_OPTIONS
+  log "keyboard: $XKB_DEFAULT_LAYOUT $XKB_DEFAULT_VARIANT"
+fi
+
 # Compatibility session (started by LightDM inside Xorg when there is no kernel graphics device,
 # see stoa-select-session): run the desktop as a full-screen window on the X server.
 if [ "$1" = "--x11" ] || { [ -n "$DISPLAY" ] && [ -z "$WAYLAND_DISPLAY" ]; }; then
