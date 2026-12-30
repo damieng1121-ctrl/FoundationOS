@@ -280,7 +280,7 @@ def install_windows(installer, app_id=None, name=None, args=None, exec_path=None
     malware_check(installer)
     if not app_id:
         check_name(installer)
-    installer = os.path.abspath(installer)
+    installer = winapps.real_path(installer)
     info = winapps.describe(installer)
     given, name = bool(name), name or info["name"]
     before_88 = slug(os.path.splitext(os.path.basename(installer))[0])   # how older versions of Stoa named it
@@ -373,22 +373,28 @@ def install_windows(installer, app_id=None, name=None, args=None, exec_path=None
            why=found["why"] if better else "")
 
 
-def add_in_place(path, engine=None):
-    """Add a Windows program that needs no installing to the Stoa menu; it stays where it is."""
+def add_in_place(path, engine=None, name=None, args=(), desktop=False):
+    """Add a Windows program that needs no installing to the Stoa menu (and the Desktop); it stays where it is."""
     malware_check(path)
-    path = os.path.abspath(path)
+    path, args = winapps.real_path(path), list(args)
     info = winapps.describe(path)
-    engine = engine or info["engine"]
-    app_id, n = slug(info["name"]), 2
-    while (rec := load_state().get(app_id)) and not (rec.get("in_place") and rec["programs"][0]["exe"] == path):
-        app_id, n = f"{slug(info['name'])}-{n}", n + 1
-    rec = {"source": "windows", "name": info["name"], "bottle": os.path.join(BOTTLES, winapps.LOOSE[engine]),
+    engine, name, st = engine or info["engine"], name or info["name"], load_state()
+    app_id = next((i for i, r in st.items() if r.get("in_place") and len(r.get("programs", [])) == 1
+                   and (r["programs"][0]["exe"], r["programs"][0]["args"]) == (path, args)), None)
+    main = {"exe": path, "args": args, "cwd": None, "menu": True}
+    if app_id:   # it's there already: keep its place in the menu, and on the Desktop
+        main = st[app_id]["programs"][0]
+    else:
+        app_id, n = slug(name), 2
+        while app_id in st:
+            app_id, n = f"{slug(name)}-{n}", n + 1
+    rec = {"source": "windows", "name": name, "bottle": os.path.join(BOTTLES, winapps.LOOSE[engine]),
            "arch": "win64", "version": info["version"], "engine": engine, "game": info["game"], "in_place": True,
-           "programs": [{"name": info["name"], "exe": path, "args": [], "cwd": None, "menu": True}]}
+           "programs": [{**main, "name": name, "desktop": desktop or main.get("desktop", False)}]}
     winapps.write_entries(app_id, rec)
     record(app_id, **rec)
-    ok(f"{info['name']} is in the Stoa menu")
-    report(id=app_id, name=info["name"], installed=True, engine=engine, exe=path, args=[], why="")
+    ok(f"{name} is in the Stoa menu")
+    report(id=app_id, name=name, installed=True, engine=engine, exe=path, args=args, why="")
 
 
 def fail(title, msg):
@@ -404,14 +410,15 @@ def run_windows(path, args=(), bottle_id=None, engine=None, only_prepare=False):
     rec = winapps.program(bottle_id) if bottle_id else None
     if bottle_id and re.match(r"[A-Za-z]:", path):
         path = winapps.unix_path(os.path.join(BOTTLES, bottle_id), path) or path
-    path = os.path.abspath(path)
+    given = os.path.abspath(path)
+    path = winapps.real_path(path)
     if not os.path.exists(path):
         fail(rec["name"] if rec else os.path.basename(path),
              f"{path} isn't there. If it's on another drive, open that drive in Files first, then try again.")
     checked = True
     if rec:
         engine, bottle, name = rec.get("engine", "wine"), rec["bottle"], rec["name"]
-        known = next((p for p in rec.get("programs", []) if p["exe"] == path and p["args"] == list(args)), {})
+        known = next((p for p in rec.get("programs", []) if p["exe"] in (given, path) and p["args"] == list(args)), {})
         name, cwd, game = known.get("name", name), known.get("cwd"), rec.get("game")
     else:
         check_name(path, installing=False)
@@ -637,7 +644,7 @@ def malware_check(path):
         print(f"{C['y']}note:{C['0']} not virus-checked ({r.stderr.strip().removeprefix('warning: not scanned: ')})")
 
 
-def install_target(target, assume_yes=False, engine=None, in_place=False):
+def install_target(target, assume_yes=False, engine=None, in_place=False, name=None, args=(), desktop=False):
     low = target.lower()
     if os.path.exists(target):
         if not low.endswith((".exe", ".msi")):  # Windows installers are checked in install_windows
@@ -645,7 +652,8 @@ def install_target(target, assume_yes=False, engine=None, in_place=False):
         if low.endswith(".fpkg"):
             return install_bundle(target)
         if low.endswith((".exe", ".msi")):
-            return add_in_place(target, engine) if in_place else install_windows(target, engine=engine)
+            return add_in_place(target, engine, name, args, desktop) if in_place else \
+                install_windows(target, engine=engine)
         if low.endswith(".deb"):
             root_helper("deb-install", os.path.abspath(target))
             return ok(f"{os.path.basename(target)} installed")
@@ -917,6 +925,9 @@ def main():
     s.add_argument("targets", nargs="+")
     s.add_argument("-y", "--yes", action="store_true")
     s.add_argument("--in-place", action="store_true", help="a .exe that needs no installing: only add it to the menu")
+    s.add_argument("--name", help="with --in-place: what it's called in the menu")
+    s.add_argument("--with-args", default="", help="with --in-place: arguments to start it with")
+    s.add_argument("--desktop", action="store_true", help="with --in-place: put it on the Desktop as well")
     engine_options(s)
     s = sp.add_parser("remove", help="remove an app")
     s.add_argument("names", nargs="+")
@@ -962,7 +973,7 @@ def main():
 
     if a.cmd == "install":
         for t in a.targets:
-            install_target(t, a.yes, a.with_engine, a.in_place)
+            install_target(t, a.yes, a.with_engine, a.in_place, a.name, shlex.split(a.with_args), a.desktop)
     elif a.cmd == "remove":
         for n in a.names:
             remove(n, a.delete_data)

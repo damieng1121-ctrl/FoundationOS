@@ -281,8 +281,16 @@ def _contents(path):
     return []
 
 
+def real_path(path):
+    """Where a program really is. "Send To > Desktop" and "Create Link" in Files make links, and a program looks for its
+    other files in the folder it's started from: that has to be its own, not the link's."""
+    path = os.path.abspath(path)
+    return os.path.realpath(path) if os.path.islink(path) else path
+
+
 def describe(path, inside=True):
     """What a .exe or .msi is, and which engine suits it. inside: also look at the files that come with it."""
+    path = real_path(path)
     stem = os.path.splitext(os.path.basename(path))[0]
     info = {"path": path, "name": "", "publisher": "", "version": "", "bits": 0, "installer": False,
             "dotnet": False, "game": False}
@@ -1179,14 +1187,23 @@ class Result:
         self.code, self.seconds, self.problem, self.detail, self.running = 0, 0.0, "", "", False
 
 
-def _look_for_problems(res, text):
-    """What the output says about a program that ended with an error."""
+def _look_for_problems(res, text, failed=False):
+    """What the output says about a program that ended. failed: it did so with an error, or couldn't even be loaded."""
+    failed = failed or res.code
     if m := CRASH.search(text):
         res.problem, res.detail = "crash", m[0].decode("utf-8", "replace").strip()
-    elif res.code and NO_DOTNET.search(text):
+    elif failed and NO_DOTNET.search(text):
         res.problem = "dotnet"
-    elif res.code and (m := MISSING.search(text)):
+    elif failed and (m := MISSING.search(text)):
         res.problem, res.detail = "missing", m[1].decode("latin1")
+
+
+def _not_loaded(exe):
+    """What Wine writes when it can't load a program, because something that it needs is missing. (Proton doesn't end
+    then, as long as another program is running in the same bottle.)"""
+    name = "".join("\\%04x" % ord(c) if not " " <= c <= "~" else "\\" + c if c in '"\\' else c
+                   for c in os.path.basename(exe))
+    return re.compile(rb'Importing dlls for L"(?:[^"\n]*\\)?' + re.escape(name.encode()) + rb'" failed[^\n]*', re.I)
 
 
 def log_path(app_id):
@@ -1207,7 +1224,7 @@ def run(engine, bottle, exe, args=(), cwd=None, arch="win64", log_name="program"
             with contextlib.suppress(OSError):
                 os.remove(old)
     folder = cwd if cwd and os.path.isdir(cwd) else os.path.dirname(exe)
-    res, start, reported = Result(), time.monotonic(), False
+    res, start, reported, not_loaded = Result(), time.monotonic(), False, _not_loaded(exe)
 
     def report():
         res.seconds = res.seconds or time.monotonic() - start
@@ -1242,10 +1259,15 @@ def run(engine, bottle, exe, args=(), cwd=None, arch="win64", log_name="program"
                 res.problem, res.detail = "crash", m[0].decode("utf-8", "replace").strip()
                 crashed = time.monotonic()
                 res.seconds = crashed - start
+            elif not res.problem and not_loaded.search(text):   # that's final: say so now
+                _look_for_problems(res, text, True)
+                if res.problem:
+                    report()
+                    reported = True
         res.code, res.running = p.wait(), False
     if not res.problem and res.code and time.monotonic() - start < 60:   # it never got going
         with open(log, "rb") as f:
-            _look_for_problems(res, f.read(LOG_LIMIT))
+            _look_for_problems(res, f.read(LOG_LIMIT), True)
     if res.problem:
         report()
     res.seconds = time.monotonic() - start

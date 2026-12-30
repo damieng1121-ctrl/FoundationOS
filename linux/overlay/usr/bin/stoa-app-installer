@@ -400,10 +400,18 @@ def crash_window(args):
     name, engine, problem, detail = (opt.get(k, "") for k in ("name", "engine", "problem", "detail"))
     new = other(engine)
     rec = winapps.program(app_id)
-    win, box = window(f"{name} stopped working")
-    header(box, exe_icon(rest[0]), f"{name} stopped working")
+    title = f"{name} can't start" if problem in ("dotnet", "missing") else f"{name} stopped working"
+    win, box = window(title)
+    header(box, exe_icon(rest[0]), title)
+    # Only the program itself was copied to the Desktop, say: no engine can help with that.
+    alone = problem == "missing" and not rec and \
+        os.path.dirname(rest[0]) in (winapps.HOME, *winapps.user_folders().values())
     if problem == "dotnet":
         s = "It needs .NET, which isn't part of Wine on Stoa. Proton has it."
+    elif alone:
+        s = (f"It needs the file {detail}, which should be next to it. If you copied or moved only the program to this "
+             "folder, open it in its own folder instead. To have it on your Desktop as well, right-click it there and "
+             "choose Send To > Desktop.")
     elif problem == "missing":
         s = (f"It needs the file {detail}, which isn't there. Installing the program again may bring it back. If not, "
              f"it may work with {new.capitalize()}.")
@@ -412,7 +420,7 @@ def crash_window(args):
     else:
         s = "It ran into an error it couldn't recover from. If it keeps happening, it may work better with Wine."
     text(box, s)
-    if new == "proton" and download_note():
+    if new == "proton" and download_note() and not alone:
         text(box, download_note(), "f-muted")
     log = last_lines(opt.get("log", ""))
     exp = Gtk.Expander(label="Details")
@@ -436,8 +444,11 @@ def crash_window(args):
               f"The Windows program {name} ({os.path.basename(rest[0])}) runs with {engine.capitalize()} on this PC "
               f"and stopped working. {detail}\nIts log:\n{log[-4000:]}")
 
-    buttons(box, button("Close", win.destroy), button(f"Try with {new.capitalize()}", again, "f-primary"),
-            button("Ask Stoa AI", ask))
+    if alone:
+        buttons(box, Gtk.Box(), button("Close", win.destroy, "f-primary"), button("Ask Stoa AI", ask))
+    else:
+        buttons(box, button("Close", win.destroy), button(f"Try with {new.capitalize()}", again, "f-primary"),
+                button("Ask Stoa AI", ask))
     win.show_all()
 
 
@@ -457,7 +468,7 @@ def main(args):
     elif args[0] == "--message":
         message(args[1], args[2])
     else:
-        path = os.path.abspath(args[0])
+        path = winapps.real_path(args[0])
         if path.lower().endswith((".exe", ".msi")):
             WindowsFile(path)
         else:
