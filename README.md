@@ -21,7 +21,7 @@ Stoa has three tracks:
 - **Stoa desktop**: labwc compositor, the Stoa bar and Stoa menu, Stoa Store, Settings, welcome app.
 - **`fpkg`**, one package manager for everything:
   - `stoa install google-chrome` / `microsoft-365` / `google-drive` / `zoom` / ... (130+ app catalog: vendor apt repos, Flathub, web apps, game set-ups)
-  - `stoa install setup.exe` / `installer.msi` - Windows programs, each in its own Wine "bottle", added to the menu
+  - `stoa install setup.exe` / `installer.msi` - Windows programs, each in its own Windows folder: games run with Proton, others with Wine
   - `stoa pack setup.exe --name "My App" --args /S` - wrap any Windows installer as a `.fpkg` Stoa package
   - `stoa install app.fpkg | file.deb | App.AppImage | flatpak:<id>`
   - `stoa update` - OS, apps, Flatpaks and Stoa packages; security updates also install automatically

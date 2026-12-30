@@ -4,6 +4,7 @@
   stoa-protect                 open the Security window
   stoa-protect scan [PATH...]  scan files/folders (default: Downloads, Desktop, Documents)
   stoa-protect check FILE      scan one file: exit 0 clean, 1 threat found (quarantined), 3 can't scan
+  stoa-protect known FILE      exit 0 if "check" would be done at once: found clean before, or nothing to scan with
   stoa-protect watch           scan new downloads as they arrive (started at sign-in)
 
 Scanning uses ClamAV, whose signatures update automatically every day. Threats are moved to
@@ -24,6 +25,8 @@ HOME = os.path.expanduser("~")
 DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share")
 QUAR = os.path.join(DATA, "stoa/quarantine")
 STATE = os.path.join(DATA, "stoa/protect.json")
+CLEAN = os.path.join(DATA, "stoa/scanned.json")  # files found clean, so that nobody waits for a second scan
+CLEAN_DAYS = 30
 HELPER = "/usr/lib/stoa/security-helper"
 TPM_MARK = "/etc/stoa/tpm-unlock"  # written by security-helper when the TPM unlocks the drive
 SIG_DIR = "/var/lib/clamav"
@@ -82,7 +85,39 @@ def quarantine(path, threat):
     return dest
 
 
-def scan(paths, quiet=False):
+def clean_files():
+    """{file: when it was found clean}, without those that are due for another scan."""
+    try:
+        with open(CLEAN) as f:
+            return {k: t for k, t in json.load(f).items() if time.time() - t < CLEAN_DAYS * 86400}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def file_key(path):
+    """Changes whenever the file does (programs can set the first time, but not the second)."""
+    st = os.stat(path)
+    return f"{os.path.realpath(path)}|{st.st_size}|{st.st_mtime_ns}|{st.st_ctime_ns}"
+
+
+def known_clean(path):
+    try:
+        return file_key(path) in clean_files()
+    except OSError:
+        return False
+
+
+def remember_clean(keys):
+    known = dict(list(clean_files().items())[-1000:])
+    known.update(dict.fromkeys(keys, time.time()))
+    os.makedirs(os.path.dirname(CLEAN), exist_ok=True)
+    tmp = f"{CLEAN}.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(known, f)
+    os.replace(tmp, CLEAN)
+
+
+def scan(paths, quiet=False, background=False):
     """Scan paths; quarantine threats. Returns (list of (path, threat), error or None)."""
     if not have_scanner():
         return [], "The antivirus isn't installed (clamav)."
@@ -91,13 +126,14 @@ def scan(paths, quiet=False):
     paths = [p for p in paths if os.path.exists(p)]
     if not paths:
         return [], None
+    keys = {p: file_key(p) for p in paths if os.path.isfile(p)}   # as they are now, not after the scan
     cmd = ["clamscan", "--recursive", "--infected", "--no-summary", "--stdout",
            "--exclude-dir=" + re.escape(QUAR), "--max-filesize=500M", "--max-scansize=1000M", *paths]
     if not quiet:
         print("Scanning " + ", ".join(paths) + " ...", flush=True)
     # The scanner loads its whole signature database each time (seconds of work): in the background, only
     # use the processor and disk when nothing else needs them, so a download never makes the desktop stutter.
-    prio = ["nice", "-n", "19", "ionice", "-c", "3"] if quiet else ["nice", "-n", "5"]
+    prio = ["nice", "-n", "19", "ionice", "-c", "3"] if background else ["nice", "-n", "5"]
     r = subprocess.run(prio + cmd, capture_output=True, text=True)
     if r.returncode == 2 and "FOUND" not in r.stdout:
         return [], (r.stderr.strip().splitlines() or ["scan failed"])[-1]
@@ -106,6 +142,8 @@ def scan(paths, quiet=False):
         m = re.match(r"^(.*): (.+) FOUND$", line)
         if m:
             found.append((m.group(1), m.group(2)))
+    if r.returncode in (0, 1):   # not after errors, such as files it couldn't read
+        remember_clean([key for p, key in keys.items() if p not in dict(found)])
     for path, threat in found:
         dest = quarantine(path, threat)
         if not quiet:
@@ -152,7 +190,7 @@ def watch():
                 for f in ready:
                     pending.pop(f)
             if ready and load_state().get("realtime", True):
-                scan([f for f in ready if os.path.isfile(f)], quiet=True)
+                scan([f for f in ready if os.path.isfile(f)], quiet=True, background=True)
 
     threading.Thread(target=worker, daemon=True).start()
     for line in p.stdout:
@@ -515,7 +553,12 @@ def main():
             sys.exit(f"error: {err}")
         print(f"{len(found)} threat(s) found." if found else "No threats found.")
         sys.exit(1 if found else 0)
+    elif a[0] == "known" and len(a) == 2:
+        can_scan = have_scanner() and signatures_date() and load_state().get("realtime", True)
+        sys.exit(0 if known_clean(a[1]) or not can_scan else 1)
     elif a[0] == "check" and len(a) == 2:
+        if known_clean(a[1]):
+            sys.exit(0)
         found, err = scan([a[1]], quiet=True)
         if err:
             print(f"warning: not scanned: {err}", file=sys.stderr)

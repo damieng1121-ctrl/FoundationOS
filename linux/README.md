@@ -177,6 +177,10 @@ compatibility layer, built on Wine and DXVK/VKD3D, which turn DirectX into Vulka
 All are in the Stoa Store (Games), `stoa install <id>`, or ask Stoa AI ("install Steam"). Vulkan, 32-bit
 graphics libraries, GameMode and a higher `vm.max_map_count` (needed by some games) are already set up.
 
+**Games from anywhere else** (a download, a disc, a fan-made launcher): double-click the installer, or the game's
+`.exe` if it needs no installing. Stoa recognises most games and runs them with GE-Proton, which it downloads the
+first time (about 600 MB); see [Windows programs](#windows-programs).
+
 **What works, honestly:**
 - Most single-player and many online Windows games, including MMOs like *Final Fantasy XIV*, *Guild Wars 2*,
   *Elder Scrolls Online*, and *World of Warcraft* via Battle.net in Lutris.
@@ -293,7 +297,7 @@ Store shows each app's real icon (from Flathub, or the website's own icon for we
 ```bash
 stoa search office
 stoa install google-chrome microsoft-365 google-drive
-stoa install ~/Downloads/SomeSetup.exe      # Windows installer, own Wine bottle, added to the menu
+stoa install ~/Downloads/SomeSetup.exe      # Windows installer, own Windows folder, added to the menu
 stoa install ~/Downloads/Product.msi
 stoa install flatpak:org.gimp.GIMP
 stoa install ./package.deb  ./App.AppImage
@@ -304,6 +308,32 @@ stoa update                                  # OS + apps + Flatpaks + Stoa packa
 
 Double-clicking an `.exe`, `.msi`, `.fpkg`, `.deb` or AppImage in **Files** opens the Stoa App Installer.
 
+### Windows programs
+
+Every installed Windows program gets a Windows folder of its own and one of two engines:
+
+| Engine | Used for |
+|---|---|
+| **Proton** (GE-Proton) | Games, and programs that need .NET. Downloaded the first time a program needs it, or taken from Steam if it's there. |
+| **Wine** (Ubuntu's) | Everything else. Already installed. |
+
+Stoa suggests one when you open the file, and says why. Right-click a program in the Stoa menu or on the Desktop to
+try the other one (its settings and saved games stay) or to uninstall it (its saved games are kept unless you tick the
+box). If a program stops working, Stoa says so and offers the other engine. In the Terminal:
+
+```bash
+stoa install ~/Downloads/Setup.exe --proton  # or --wine; without either, Stoa chooses
+stoa install --in-place ~/Games/Game.exe     # a program that needs no installing: only adds it to the menu
+stoa run ~/Games/Game.exe                    # open it without adding it
+stoa engine my-game wine                     # change the engine; without one, it shows the current one
+stoa remove my-game --delete-data            # uninstall, and delete the saved games too
+```
+
+Logs of the last run are in `~/.cache/stoa/windows`. The version of GE-Proton is set in
+`overlay/usr/share/stoa/proton.json`: to move to a newer one, change its name, address, SHA-512 and sizes; the *Check
+the Proton download* workflow then tests them, and PCs that have Stoa's Proton get the new one with their next app
+update. Code: `overlay/usr/lib/stoa/winapps.py`.
+
 ### What runs, honestly
 
 | Software | How it runs on Stoa |
@@ -313,7 +343,7 @@ Double-clicking an `.exe`, `.msi`, `.fpkg`, `.deb` or AppImage in **Files** open
 | Google Drive | Drive/Docs/Sheets/Slides apps, plus optional `~/Google Drive` folder sync (`stoa install google-drive-sync`) |
 | OneDrive, Dropbox | Folder sync via rclone (`onedrive-sync`, `dropbox-sync`) |
 | Zoom, Slack, Spotify, Discord, Steam, OBS... | Flathub |
-| Other Windows `.exe` / `.msi` programs | Wine 9 (64- and 32-bit). Many apps work; apps with kernel drivers, anti-cheat or deep Windows integration won't. For tricky apps install **Bottles** from the Store. |
+| Other Windows `.exe` / `.msi` programs | Games and .NET programs with GE-Proton, others with Wine 9 (64- and 32-bit). Many work; programs with kernel drivers, anti-cheat or deep Windows integration won't. For tricky ones install **Bottles** from the Store. |
 
 ### Stoa packages (`.fpkg`)
 
@@ -332,7 +362,7 @@ stoa install notepad-8.6.fpkg
 `stoa update` installs newer versions automatically.
 
 Manifest fields: `id`, `name`, `version`, `type` (`windows` | `native` | `webapp`), `description`,
-`installer`, `args`, `exec`, `arch` (`win64`/`win32`), `winetricks` (list of verbs), `portable`, `icon`,
+`installer`, `args`, `exec`, `arch` (`win64`/`win32`), `engine` (`wine`/`proton`), `winetricks` (list of verbs, Wine only), `portable`, `icon`,
 `update_url`, `url` (web apps).
 
 ## Updates

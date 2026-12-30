@@ -307,6 +307,7 @@ class StartMenu(Popup):
                                                                   self._build_home(), self.home.show_all(),
                                                                   self.shell.taskbar.refresh_apps()))
             m.append(it)
+        apps.add_windows_options(m, a, before=self.close_popup)
         m.show_all()
         m.popup_at_pointer(ev)
         return True

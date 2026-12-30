@@ -1,0 +1,42 @@
+name: Check the Proton download
+
+# Stoa downloads GE-Proton from its own release page when someone first opens a Windows game. This does the same, to
+# find out about a wrong address, size or checksum before anyone's PC does.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"  # is it still there?
+  push:
+    paths:
+      - linux/overlay/usr/share/stoa/proton.json
+      - linux/overlay/usr/lib/stoa/winapps.py
+      - .github/workflows/check-proton.yml
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and unpack it as Stoa does
+        working-directory: linux/overlay/usr/lib/stoa
+        env:
+          STOA_PROTON_JSON: ${{ github.workspace }}/linux/overlay/usr/share/stoa/proton.json
+        run: |
+          python3 - <<'EOF'
+          import os, subprocess, sys
+          sys.path.insert(0, ".")
+          import winapps
+          pin, seen = winapps.pinned(), {}
+          folder = winapps.get_proton(print, lambda have, total: seen.update(size=have))
+          assert folder == winapps.find_proton() == os.path.join(winapps.PROTONS, pin["name"]), folder
+          seen["unpacked"] = int(subprocess.run(["du", "-sB1", folder], capture_output=True, text=True).stdout.split()[0])
+          print("Real sizes:", seen)
+          for what, real in seen.items():
+              if not 0.9 * pin[what] <= real <= 1.1 * pin[what]:
+                  sys.exit(f"{what} in proton.json is {pin[what]}, but it's really {real}.")
+          print("Everything in proton.json is right.")
+          EOF

@@ -1,5 +1,7 @@
 """Shared look & helpers for Stoa's GTK apps."""
+import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -86,59 +88,134 @@ def logo_image(size=40):
 
 
 class CommandRunner(Gtk.Dialog):
-    """Runs a command, streaming its output into a log view."""
+    """Runs a command, streaming its output into a log view.
 
-    def __init__(self, parent, title, cmd, on_done=None):
+    Lines that start with "@" aren't shown: "@progress PERCENT TEXT" moves the bar, "@result JSON" ends up in
+    self.result. cancel: offer to stop the command, for those that tidy up when they are stopped. compact: show only
+    what it's doing now, with the log folded away unless it fails."""
+
+    def __init__(self, parent, title, cmd, on_done=None, cancel=False, compact=False):
         super().__init__(title=title, transient_for=parent, modal=True)
-        self.set_default_size(720, 420)
-        self.on_done = on_done
+        css(self, "f-dark")
+        self.on_done, self.compact, self.result = on_done, compact, {}
+        self._rest, self._fraction, self._ended, self._hidden = b"", None, False, False
         box = self.get_content_area()
         box.set_spacing(10)
-        box.set_border_width(12)
-        self.status = Gtk.Label(label=title + "…", xalign=0)
+        box.set_border_width(16 if compact else 12)
+        self.status = Gtk.Label(label=title + "…", xalign=0, wrap=compact, max_width_chars=56 if compact else -1)
         css(self.status, "f-h2")
         box.pack_start(self.status, False, False, 0)
         self.spinner = Gtk.ProgressBar()
         self.spinner.pulse()
         box.pack_start(self.spinner, False, False, 0)
+        self.extra = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)   # room for what comes after
+        box.pack_start(self.extra, False, False, 0)
         sw = Gtk.ScrolledWindow()
         sw.set_vexpand(True)
         self.view = Gtk.TextView(editable=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR)
         css(self.view, "f-log")
+        buf = self.view.get_buffer()
+        self._end = buf.create_mark(None, buf.get_end_iter(), False)   # stays at the end
         sw.add(self.view)
-        box.pack_start(sw, True, True, 0)
+        self.log = sw
+        if compact:
+            sw.set_size_request(-1, 200)
+            self.log = Gtk.Expander(label="Details")
+            self.log.set_resize_toplevel(True)
+            self.log.add(sw)
+            self.set_default_size(480, 120)
+        else:
+            self.set_default_size(720, 420)
+        box.pack_start(self.log, True, True, 0)
+        self.cancel_btn = self.add_button("Cancel", Gtk.ResponseType.CANCEL) if cancel else None
         self.close_btn = self.add_button("Close", Gtk.ResponseType.CLOSE)
         self.close_btn.set_sensitive(False)
-        self.connect("response", lambda *a: self.destroy())
+        for b in filter(None, (self.cancel_btn, self.close_btn)):
+            css(b, "f-ghost")
+        self.connect("response", self._response)
+        self.connect("delete-event", lambda *_: True)   # _response decides
         self.show_all()
-        env = dict(os.environ, PYTHONUNBUFFERED="1")
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        self.close_btn.set_visible(not cancel)
+        env = dict(os.environ, PYTHONUNBUFFERED="1", STOA_PROGRESS="1")
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, bufsize=0)
         GLib.io_add_watch(self.proc.stdout, GLib.IO_IN | GLib.IO_HUP, self._read)
-        self._pulse = GLib.timeout_add(120, lambda: (self.spinner.pulse(), True)[1])
+        self._pulse = GLib.timeout_add(120, self._tick)
+
+    def _tick(self):
+        if self._fraction is None:
+            self.spinner.pulse()
+        return True
+
+    def _response(self, _dialog, response):
+        if self._ended:
+            if response in (Gtk.ResponseType.CLOSE, Gtk.ResponseType.CANCEL, Gtk.ResponseType.DELETE_EVENT):
+                self.destroy()
+        elif self.cancel_btn and response in (Gtk.ResponseType.CANCEL, Gtk.ResponseType.DELETE_EVENT):
+            self.cancel_btn.set_sensitive(False)
+            self.status.set_text("Stopping…")
+            self.on_done, self._hidden = None, True   # the window goes as soon as the command has tidied up
+            self.proc.terminate()
+        elif response == Gtk.ResponseType.DELETE_EVENT:
+            self._hidden = True   # it carries on out of sight
+            self.hide()
+
+    def _line(self, text):
+        text = re.sub(r"\x1b\[[0-9;]*m", "", text.rstrip("\r").rsplit("\r", 1)[-1])
+        if text.startswith("@progress "):
+            _at, percent, *what = text.split(" ", 2)
+            self._fraction = int(percent) / 100
+            self.spinner.set_fraction(self._fraction)
+            self.spinner.set_show_text(True)
+            self.spinner.set_text(what[0] if what else None)
+            return
+        if text.startswith("@result "):
+            self.result = json.loads(text[8:])
+            return
+        if text.startswith(":: ") and not self._hidden:
+            self._fraction = None
+            self.spinner.set_show_text(False)
+            if self.compact:
+                self.status.set_text(text[3:] + "…")
+        buf = self.view.get_buffer()
+        buf.insert(buf.get_end_iter(), text + "\n")
+        self.view.scroll_to_mark(self._end, 0, False, 0, 0)
 
     def _read(self, src, cond):
-        line = src.readline()
-        if line:
-            buf = self.view.get_buffer()
-            text = line.decode(errors="replace")
-            import re
-            text = re.sub(r"\x1b\[[0-9;]*m", "", text)
-            buf.insert(buf.get_end_iter(), text)
-            self.view.scroll_to_iter(buf.get_end_iter(), 0, False, 0, 0)
+        data = os.read(src.fileno(), 1 << 16)
+        *lines, self._rest = (self._rest + data).split(b"\n")
+        if not data and self._rest:
+            lines.append(self._rest)
+        for line in lines:
+            self._line(line.decode(errors="replace"))
+        if data:
             return True
         rc = self.proc.wait()
+        self._ended = True
         GLib.source_remove(self._pulse)
+        self.spinner.set_show_text(False)
         self.spinner.set_fraction(1.0)
+        if self._hidden:
+            self.destroy()
+            if self.on_done:
+                self.on_done(rc)
+            return False
         self.status.set_text("Done" if rc == 0 else f"Failed (exit code {rc})")
+        if self.cancel_btn:
+            self.cancel_btn.hide()
+        self.close_btn.show()
         self.close_btn.set_sensitive(True)
-        if rc != 0 and shutil.which("stoa-assistant"):
-            buf = self.view.get_buffer()
-            log = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)[-5000:]
-            ask = self.add_button("Ask Stoa AI to fix this", Gtk.ResponseType.HELP)
-            css(ask, "f-primary")
-            ask.connect("clicked", lambda *_: spawn(
-                "stoa-assistant", "--help-with", f"'{self.get_title()}' failed (exit code {rc}). Output:\n{log}"))
-            ask.show()
+        if rc != 0:
+            if self.compact:
+                self.spinner.hide()
+                self.log.set_expanded(True)
+            if shutil.which("stoa-assistant"):
+                buf = self.view.get_buffer()
+                log = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)[-5000:]
+                ask = self.add_button("Ask Stoa AI to fix this", Gtk.ResponseType.HELP)
+                css(ask, "f-primary")
+                ask.connect("clicked", lambda *_: spawn(
+                    "stoa-assistant", "--help-with", f"'{self.get_title()}' failed (exit code {rc}). Output:\n{log}"))
+                ask.show()
         if self.on_done:
             self.on_done(rc)
         return False

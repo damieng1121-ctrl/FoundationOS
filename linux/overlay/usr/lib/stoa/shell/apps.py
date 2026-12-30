@@ -1,9 +1,11 @@
 """Applications: lookup, pinning, launching and matching windows to apps."""
 import json
 import os
+import re
 import subprocess
+import sys
 
-from gi.repository import Gio, GLib
+from gi.repository import Gio, GLib, Gtk
 
 import system
 
@@ -93,7 +95,32 @@ def run_command(cmd):
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def add_windows_options(menu, a, before=None):
+    """For a Windows program that Stoa installed, add to a right-click menu: change its engine, and uninstall it."""
+    bottle = re.search(r"/stoa/bottles/([^/\"']+)", a.get_commandline() or "")
+    app_id = a.get_string("X-Stoa-Windows") or (bottle and bottle[1])
+    if not app_id:
+        return
+    if "/usr/lib/stoa" not in sys.path:
+        sys.path.append("/usr/lib/stoa")
+    import winapps   # only now, because the desktop starts faster without it
+    rec = winapps.program(app_id)
+    if not rec:
+        return
+    new = "wine" if rec.get("engine") == "proton" else "proton"
+    menu.append(Gtk.SeparatorMenuItem())
+    for label, *args in ((f"Run with {new.capitalize()} instead", "--switch", app_id, new),
+                         ("Uninstall…", "--remove", app_id)):
+        it = Gtk.MenuItem(label=label)
+        it.connect("activate", lambda _i, args=args: (before and before(), subprocess.Popen(
+            ["stoa-app-installer", *args], start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))
+        menu.append(it)
+
+
 _wmclass_cache = {}
+_monitor = Gio.AppInfoMonitor.get()   # an app was installed, changed or removed
+_monitor.connect("changed", lambda *_: _wmclass_cache.clear())
 
 
 def for_app_id(app_id):

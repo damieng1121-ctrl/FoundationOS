@@ -4,14 +4,14 @@
 One front end for every way software reaches Stoa:
 
   catalog apps   stoa install google-chrome          (apt repos, Flatpak, web apps, Windows apps)
-  Windows apps   stoa install ~/Downloads/setup.exe   (.exe / .msi, each in its own Wine "bottle")
+  Windows apps   stoa install ~/Downloads/setup.exe   (.exe / .msi, each in a Windows folder of its own; games run
+                                                      with Proton, other programs with Wine)
   bundles        stoa install app.fpkg               (Stoa package format, see `fpkg pack`)
   Linux pkgs     stoa install ./thing.deb | ./App.AppImage | flatpak:org.gimp.GIMP | apt:vlc
   updates        stoa update                          (OS + apt + Flatpak + bundles)
 """
 import argparse
 import datetime
-import glob
 import hashlib
 import json
 import os
@@ -19,21 +19,23 @@ import re
 import shlex
 import shutil
 import urllib.parse
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 
 import yaml
 
+sys.path.insert(0, "/usr/lib/stoa")
+import winapps  # noqa: E402
+
 CATALOG = os.environ.get("FPKG_CATALOG", "/usr/share/stoa/catalog.yaml")
 HELPER = "/usr/lib/stoa/fpkg-helper"
 HOME = os.path.expanduser("~")
-DATA = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")), "stoa")
-STATE = os.path.join(DATA, "fpkg", "installed.json")
-BOTTLES = os.path.join(DATA, "bottles")
-APPS_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")), "applications")
+DATA, APPS_DIR, BOTTLES = winapps.DATA, winapps.APPS_DIR, winapps.BOTTLES
 APPIMAGES = os.path.join(HOME, "Applications")
 FLATHUB = "https://dl.flathub.org/repo/flathub.flatpakrepo"
 UA = "fpkg/0.2 (Stoa)"
@@ -73,33 +75,18 @@ def have(cmd):
 
 # --------------------------------------------------------------------------- state
 
-def load_state():
-    try:
-        with open(STATE) as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
-
-
-def save_state(st):
-    os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    tmp = STATE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(st, f, indent=2, sort_keys=True)
-    os.replace(tmp, STATE)
+load_state, slug = winapps.load_state, winapps.slug
 
 
 def record(app_id, **info):
-    st = load_state()
     info["installed_at"] = datetime.datetime.now().isoformat(timespec="seconds")
-    st[app_id] = info
-    save_state(st)
+    with winapps.edit_state() as st:
+        st[app_id] = info
 
 
 def forget(app_id):
-    st = load_state()
-    st.pop(app_id, None)
-    save_state(st)
+    with winapps.edit_state() as st:
+        st.pop(app_id, None)
 
 
 # ------------------------------------------------------------------------- catalog
@@ -247,146 +234,257 @@ def install_rclone(app):
     ok(f"{app['name']} is available in {mount}")
 
 
-# --- Windows apps (Wine bottles) --------------------------------------------
+# --- Windows apps (see winapps.py) --------------------------------------------
 
 def dq(s):
     """Quote an argument for a .desktop Exec line (the spec only allows double quotes)."""
     return '"' + re.sub(r'([\\"`$])', r'\\\1', s) + '"'
 
 
-def slug(s):
-    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-") or "app"
+def progress(done, total):
+    """How far a download is: for Stoa's windows as '@progress' lines, in a terminal on one line."""
+    percent = int(100 * done / total) if total else 0
+    if percent == progress.last:
+        return
+    progress.last = percent
+    text = f"{done / 1e6:.0f} of {total / 1e6:.0f} MB"
+    if os.environ.get("STOA_PROGRESS"):
+        print(f"@progress {percent} {text}", flush=True)
+    elif sys.stdout.isatty():
+        print(f"\r   {text} ", end="\n" if done >= total else "", flush=True)
 
 
-def wine_env(bottle, arch="win64"):
-    return {
-        "WINEPREFIX": bottle,
-        "WINEARCH": arch,
-        "WINEDEBUG": "-all",
-        # Wine Mono / Gecko are not packaged; skip their download prompts.
-        "WINEDLLOVERRIDES": "mscoree,mshtml=",
-    }
+progress.last = -1
 
 
-def wine_bin():
-    for w in ("wine", "wine64", "/usr/lib/wine/wine64"):
-        if have(w) or os.path.exists(w):
-            return w
-    die("Wine is not installed (run: fpkg install apt:wine)")
+def report(**result):
+    """Tell Stoa's own windows how it went."""
+    if os.environ.get("STOA_PROGRESS"):
+        print("@result " + json.dumps(result), flush=True)
 
 
-def wineserver_bin():
-    for w in ("wineserver", "/usr/lib/wine/wineserver64", "/usr/lib/wine/wineserver"):
-        if have(w) or os.path.exists(w):
-            return w
-    return None
-
-
-def new_bottle(app_id, arch="win64", verbs=()):
-    bottle = os.path.join(BOTTLES, app_id)
-    env = wine_env(bottle, arch)
-    if not os.path.exists(os.path.join(bottle, "system.reg")):
-        say(f"Creating Windows environment for {app_id}")
-        os.makedirs(BOTTLES, exist_ok=True)
-        run([wine_bin(), "wineboot", "-i"], env=env, check=False)
-    if verbs:
-        if not have("winetricks"):
-            die("winetricks is required for this app")
-        run(["winetricks", "-q", *verbs], env=env, check=False)
-    return bottle, env
-
-
-def wine_desktop_files(bottle):
-    """Shortcuts Wine generated for this bottle's Start-menu entries."""
-    found = []
-    for path in glob.glob(os.path.join(APPS_DIR, "wine", "**", "*.desktop"), recursive=True):
-        try:
-            with open(path, errors="ignore") as f:
-                text = f.read()
-        except OSError:
-            continue
-        if f'WINEPREFIX="{bottle}"' in text or f"WINEPREFIX={bottle} " in text:
-            found.append(path)
-    return found
-
-
-def find_exes(bottle):
-    pf = []
-    for d in ("Program Files", "Program Files (x86)"):
-        pf += glob.glob(os.path.join(bottle, "drive_c", d, "**", "*.exe"), recursive=True)
-    skip = re.compile(r"(unins|setup|update|crash|helper|install|vc_?redist)", re.I)
-    builtin = re.compile(r"/(Internet Explorer|Windows NT|Windows Media Player|Common Files)/", re.I)
-    return [p for p in pf if not skip.search(os.path.basename(p)) and not builtin.search(p)]
+def check_name(path, installing=True):
+    """Programs that Stoa has a better way for."""
+    base = os.path.basename(path)
+    if re.search(r"synapse|razer.?central|razerinstaller", base, re.I):
+        fail("Razer Synapse", "Razer Synapse needs Razer's Windows drivers, so it can't run on Stoa (or any Linux). "
+             "Install 'Razer devices' instead - stoa install razer - for lighting, DPI, polling rate and "
+             "battery on Razer keyboards, mice and headsets.")
+    if installing and re.search(r"movie.?duels|jedi.?academy|\bjka\b|openjk|\bja\+|jedi.?knight", base, re.I):
+        # Jedi Academy mods install into the game (with their own Stoa menu entry), not as separate Windows apps.
+        os.execvp("stoa-game-setup", ["stoa-game-setup", "jka-mod", os.path.abspath(path)])
 
 
 def install_windows(installer, app_id=None, name=None, args=None, exec_path=None, verbs=(), arch="win64",
-                    icon=None, version=None, portable=False, extra_state=None):
+                    icon=None, version=None, portable=False, extra_state=None, engine=None):
     malware_check(installer)
-    if re.search(r"synapse|razer.?central|razerinstaller", os.path.basename(installer), re.I):
-        die("Razer Synapse needs Razer's Windows drivers, so it can't run on Stoa (or any Linux). "
-            "Install 'Razer devices' instead - stoa install razer - for lighting, DPI, polling rate and "
-            "battery on Razer keyboards, mice and headsets.")
-    if re.search(r"movie.?duels|jedi.?academy|\bjka\b|openjk|\bja\+|jedi.?knight", os.path.basename(installer), re.I) \
-            and not app_id:
-        # Jedi Academy mods install into the game (with their own Stoa menu entry), not as separate Windows apps.
-        os.execvp("stoa-game-setup", ["stoa-game-setup", "jka-mod", os.path.abspath(installer)])
+    if not app_id:
+        check_name(installer)
     installer = os.path.abspath(installer)
-    name = name or os.path.splitext(os.path.basename(installer))[0]
-    app_id = app_id or slug(name)
-    bottle, env = new_bottle(app_id, arch, verbs)
-    w = wine_bin()
-    before = set(find_exes(bottle))
-    if portable:
-        dest = os.path.join(bottle, "drive_c", "Program Files", name)
-        os.makedirs(dest, exist_ok=True)
-        shutil.copy2(installer, dest)
-        exec_path = exec_path or os.path.join(dest, os.path.basename(installer))
-    elif installer.lower().endswith(".msi"):
-        say(f"Running Windows installer (MSI) for {name}")
-        run([w, "msiexec", "/i", installer, *(args or [])], env=env, check=False)
-    else:
-        say(f"Running Windows installer for {name}")
-        run([w, installer, *(args or [])], env=env, check=False)
-    ws = wineserver_bin()
-    if ws:
-        run([ws, "-w"], env=env, check=False)  # wait for the installer's background processes
+    info = winapps.describe(installer)
+    given, name = bool(name), name or info["name"]
+    before_88 = slug(os.path.splitext(os.path.basename(installer))[0])   # how older versions of Stoa named it
+    app_id = app_id or (before_88 if winapps.program(before_88) else slug(name))
+    old = winapps.program(app_id) or {}
+    chosen = bool(engine or old)
+    if not engine:   # what it had, else what suits it; the Store's and packaged programs say so if it isn't Wine
+        engine = old.get("engine") or ("wine" if extra_state or verbs else info["engine"])
+        if engine == "proton" and not old:
+            say(f"{name}: {info['why']}, so Stoa runs it with Proton")
+    if engine == "proton" and verbs:
+        die("winetricks only works for programs that run with Wine")
+    bottle = os.path.join(BOTTLES, app_id)
+    fresh = winapps.bottle_engine(bottle) is None
+    done = False
+    try:
+        winapps.prepare(bottle, engine, name, arch, say, progress)
+        if verbs:
+            if not have("winetricks"):
+                die("winetricks is required for this app")
+            env = winapps.command("wine", bottle, ["winetricks"], arch, quiet=True)[1]
+            run(["winetricks", "-q", *verbs], env=env, check=False)
+        before, start = set(winapps.installed_exes(bottle)), time.time()
+        if portable:
+            dest = os.path.join(bottle, "drive_c", "Program Files", name)
+            os.makedirs(dest, exist_ok=True)
+            shutil.copy2(installer, dest)
+            exec_path = exec_path or os.path.join(dest, os.path.basename(installer))
+            result = winapps.Result()
+        else:
+            say(f"Running the installer for {name}: follow the steps in its own window")
+            argv = [installer, *(args or [])]
+            if installer.lower().endswith(".msi"):
+                argv = ["msiexec", "/i", "Z:" + installer.replace("/", "\\"), *(args or [])]
+            result = winapps.run_installer(engine, bottle, argv, arch, app_id)
+        rec = {"source": "windows", "name": name, "bottle": bottle, "arch": arch, "version": version or info["version"],
+               "engine": engine, "programs": [p for p in old.get("programs", []) if os.path.exists(p["exe"])],
+               "links": old.get("links", []), **(extra_state or {})}
+        if exec_path:
+            exe = winapps.unix_path(bottle, exec_path) or exec_path
+            if os.path.exists(exe) and not any(p["exe"] == exe for p in rec["programs"]):
+                rec["programs"].append({"name": name, "exe": exe, "args": [], "cwd": None, "menu": True,
+                                        **({"saved_icon": icon} if icon else {})})
+        elif not winapps.find_programs(rec, start) and not rec["programs"]:
+            new = [e for e in winapps.installed_exes(bottle) if e not in before]
+            rec["programs"] = [{"name": name, "exe": e, "args": [], "cwd": None, "menu": True} for e in new[:1]]
+        if not rec["programs"]:
+            report(id=app_id, name=name, installed=False, engine=engine, problem=result.problem, detail=result.detail)
+            if result.problem:
+                hint = " It may work with Proton: add --proton" if engine == "wine" else ""
+                die(f"the installer of {name} stopped working ({result.detail or 'it needs .NET'}).{hint}")
+            print(f"{C['y']}!{C['0']} Nothing was installed: the installer was closed before it was finished, or it "
+                  "put the program in a place Stoa doesn't know.")
+            return
+        main = rec["programs"][0]
+        if not given and not old:
+            rec["name"] = name = main["name"]   # "My Game" says more than "mygame-setup"
+        found = winapps.describe(main["exe"])
+        rec["game"] = info["game"] or found["game"]
+        if old and not old.get("programs"):   # Wine made the entries before Stoa did; keep the place of a pinned one
+            winapps.remove_entries(old)
+            if old.get("launcher"):
+                main["entry"] = old["launcher"]
+        winapps.write_entries(app_id, rec)
+        record(app_id, **rec)
+        done = True
+        winapps.restore_data(app_id, bottle, say)
+    except winapps.WinError as e:
+        die(str(e))
+    except SystemExit:   # cancelled
+        winapps.stop(bottle)
+        raise
+    finally:
+        if fresh and not done:   # don't leave an empty Windows folder of 1 GB behind
+            winapps.stop(bottle)
+            shutil.rmtree(bottle, ignore_errors=True)
+    ok(f"{name} installed - find it in the Stoa menu")
+    better = engine == "wine" and found["engine"] == "proton" and not extra_state
+    if better and not chosen and winapps.find_proton():
+        say(f"{name}: {found['why']}, so Stoa runs it with Proton")
+        try:
+            winapps.set_engine(app_id, "proton", say)
+            engine, better = "proton", False
+        except winapps.WinError as e:
+            print(f"   {e}")
+    if better:
+        print(f"   {found['why'][0].upper() + found['why'][1:]}. If it doesn't run well, try it with Proton: "
+              f"stoa engine {app_id} proton")
+    report(id=app_id, name=name, installed=True, engine=engine, exe=main["exe"], args=main["args"],
+           why=found["why"] if better else "")
 
-    shortcuts = wine_desktop_files(bottle)
-    launcher = None
-    if exec_path:
-        target = exec_path
-        if re.match(r"^[A-Za-z]:", exec_path):
-            target = os.path.join(bottle, "drive_c", exec_path[3:].replace("\\", "/"))
-    elif not shortcuts:
-        exes = [e for e in find_exes(bottle) if e not in before]
-        target = exes[0] if exes else None
-    else:
-        target = None
-    if target:
-        e = " ".join(dq(f"{k}={v}") for k, v in env.items())
-        launcher = write_desktop(
-            f"fpkg-win-{app_id}",
-            name,
-            f"env {e} {w} {dq(target)}",
-            icon=icon or "wine",
-            comment=f"Windows application ({name})",
-            extra="Categories=Wine;\n",
-        )
-    st = {"source": "windows", "name": name, "bottle": bottle, "arch": arch, "version": version,
-          "launcher": launcher, "shortcuts": shortcuts}
-    st.update(extra_state or {})
-    record(app_id, **st)
-    if shortcuts or launcher:
-        ok(f"{name} installed - find it in the Stoa menu")
-    else:
-        print(f"{C['y']}!{C['0']} {name}: installer finished but no program was found. "
-              f"Use `fpkg run --bottle {app_id} <file.exe>` to run something inside it.")
+
+def add_in_place(path, engine=None):
+    """Add a Windows program that needs no installing to the Stoa menu; it stays where it is."""
+    malware_check(path)
+    path = os.path.abspath(path)
+    info = winapps.describe(path)
+    engine = engine or info["engine"]
+    app_id, n = slug(info["name"]), 2
+    while (rec := load_state().get(app_id)) and not (rec.get("in_place") and rec["programs"][0]["exe"] == path):
+        app_id, n = f"{slug(info['name'])}-{n}", n + 1
+    rec = {"source": "windows", "name": info["name"], "bottle": os.path.join(BOTTLES, winapps.LOOSE[engine]),
+           "arch": "win64", "version": info["version"], "engine": engine, "game": info["game"], "in_place": True,
+           "programs": [{"name": info["name"], "exe": path, "args": [], "cwd": None, "menu": True}]}
+    winapps.write_entries(app_id, rec)
+    record(app_id, **rec)
+    ok(f"{info['name']} is in the Stoa menu")
+    report(id=app_id, name=info["name"], installed=True, engine=engine, exe=path, args=[], why="")
 
 
-def run_windows(path, bottle_id=None):
-    bottle = os.path.join(BOTTLES, bottle_id or "default")
-    _, env = new_bottle(os.path.basename(bottle))
-    os.execvpe(wine_bin(), [wine_bin(), os.path.abspath(path)], {**os.environ, **env})
+def fail(title, msg):
+    """Give up, and say why where the person sees it: in a window, unless this came from a terminal or a window."""
+    if not sys.stdout.isatty() and not os.environ.get("STOA_PROGRESS") and have("stoa-app-installer"):
+        subprocess.Popen(["stoa-app-installer", "--message", title, msg], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    die(msg)
+
+
+def run_windows(path, args=(), bottle_id=None, engine=None, only_prepare=False):
+    """Start a Windows program and wait for it to end: one that's installed (bottle_id), or any .exe."""
+    rec = winapps.program(bottle_id) if bottle_id else None
+    if bottle_id and re.match(r"[A-Za-z]:", path):
+        path = winapps.unix_path(os.path.join(BOTTLES, bottle_id), path) or path
+    path = os.path.abspath(path)
+    if not os.path.exists(path):
+        fail(rec["name"] if rec else os.path.basename(path),
+             f"{path} isn't there. If it's on another drive, open that drive in Files first, then try again.")
+    checked = True
+    if rec:
+        engine, bottle, name = rec.get("engine", "wine"), rec["bottle"], rec["name"]
+        known = next((p for p in rec.get("programs", []) if p["exe"] == path and p["args"] == list(args)), {})
+        name, cwd, game = known.get("name", name), known.get("cwd"), rec.get("game")
+    else:
+        check_name(path, installing=False)
+        checked = not have("stoa-protect") or subprocess.run(["stoa-protect", "known", path]).returncode == 0
+        info = winapps.describe(path)
+        if bottle_id:   # an extra program in a bottle that's there already
+            bottle = os.path.join(BOTTLES, bottle_id)
+            engine = engine or winapps.bottle_engine(bottle) or info["engine"]
+        else:
+            engine = engine or info["engine"]
+            bottle = os.path.join(BOTTLES, winapps.LOOSE[engine])
+        name, cwd, game = info["name"], None, info["game"]
+    prepared = os.environ.pop("STOA_PREPARED", "")   # set by the window below, so that it never opens twice
+    ready = checked and winapps.ready(bottle, engine)
+    if not (ready or prepared or only_prepare or sys.stdout.isatty()) and have("stoa-app-installer"):
+        # That may take minutes: show a window meanwhile, which starts the program when it's ready.
+        os.execvp("stoa-app-installer", ["stoa-app-installer", "--start", *sys.argv[2:]])
+    if not (checked or prepared):
+        malware_check(path)
+    try:
+        winapps.prepare(bottle, engine, name, (rec or {}).get("arch", "win64"), say, progress)
+        if only_prepare:
+            return 0
+
+        def mention(what, hint):
+            other = "Wine" if engine == "proton" else "Proton"
+            if have("notify-send"):
+                subprocess.run(["notify-send", "-a", name, "-i", "dialog-warning", what, hint + (
+                    f" right-click it in the Stoa menu to try {other} instead." if rec else f" try it with {other}.")])
+
+        def problem(res):
+            if res.running or res.seconds > 120:   # part of it, or after a while: no need to interrupt anyone
+                mention(f"Something in {name} stopped working" if res.running else f"{name} stopped working",
+                        "If this keeps happening,")
+            else:
+                subprocess.Popen(["stoa-app-installer", "--crashed", bottle_id if rec else "-", "--engine", engine,
+                                  "--name", name, "--problem", res.problem, "--detail", res.detail, "--log",
+                                  winapps.log_path(log), path, *args], start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        log, start = (bottle_id if rec else os.path.basename(bottle)), time.time()
+        res = winapps.run(engine, bottle, path, args, cwd, (rec or {}).get("arch", "win64"), log, game,
+                          problem if have("stoa-app-installer") and not sys.stdout.isatty() else None)
+        if res.code and not res.problem and res.seconds < 10 and not sys.stdout.isatty():
+            mention(f"{name} closed again right away", f"It reported error {res.code}. If it should have stayed open,")
+        if sys.stdout.isatty() and res.problem:
+            print(f"{C['y']}!{C['0']} {name} stopped working: {res.detail or 'it needs .NET'}\n   "
+                  f"Log: {winapps.log_path(log)}")
+    except winapps.WinError as e:
+        fail(name, str(e))
+    new_shortcuts(bottle, start, name, engine, bottle_id if rec else None)
+    return res.code
+
+
+def new_shortcuts(bottle, since, name, engine, app_id):
+    """Add what a program has installed while it ran (a launcher its games, say) to the Stoa menu."""
+    st = load_state()
+    if app_id:
+        rec = st.get(app_id)
+        if not rec or "programs" not in rec:
+            return   # uninstalled meanwhile, or from before Stoa made the entries itself
+    else:
+        rec = {"source": "windows", "name": name, "bottle": bottle, "arch": "win64", "engine": engine, "in_place": True}
+    known = {k for i, r in st.items() if i != app_id and r.get("bottle") == bottle for k in r.get("links", [])}
+    if not winapps.find_programs(rec, since, known):
+        return
+    if not app_id:
+        rec["name"] = rec["programs"][0]["name"]
+        app_id = slug(rec["name"])
+        while app_id in st:
+            app_id += "-2"
+    winapps.write_entries(app_id, rec)
+    record(app_id, **rec)
 
 
 def resolve_download(spec):
@@ -414,7 +512,7 @@ def download(url, dest_dir):
     return dest
 
 
-def install_catalog_windows(app):
+def install_catalog_windows(app, engine=None):
     url, version = resolve_download(app["download"])
     with tempfile.TemporaryDirectory() as td:
         path = download(url, td)
@@ -424,7 +522,7 @@ def install_catalog_windows(app):
                 die("checksum mismatch - refusing to install")
         install_windows(path, app["id"], app["name"], app.get("args", []), app.get("exec"),
                         app.get("winetricks", []), app.get("arch", "win64"), app.get("icon"), version,
-                        extra_state={"catalog": True})
+                        extra_state={"catalog": True}, engine=engine or app.get("engine"))
 
 
 # --- .fpkg bundles ----------------------------------------------------------
@@ -457,7 +555,8 @@ def install_bundle(path):
                             manifest.get("args", []), manifest.get("exec"), manifest.get("winetricks", []),
                             manifest.get("arch", "win64"), icon, manifest.get("version"),
                             portable=manifest.get("portable", False),
-                            extra_state={"update_url": manifest.get("update_url"), "bundle": True})
+                            extra_state={"update_url": manifest.get("update_url"), "bundle": True},
+                            engine=manifest.get("engine"))
         elif t == "native":
             dest = os.path.join(DATA, "apps", app_id)
             shutil.rmtree(dest, ignore_errors=True)
@@ -497,6 +596,8 @@ def pack(args):
             manifest["exec"] = args.exec
         if args.winetricks:
             manifest["winetricks"] = args.winetricks.split(",")
+        if args.engine:
+            manifest["engine"] = args.engine
     else:
         if not args.exec:
             die("--exec is required for native packages (path of the program inside the payload)")
@@ -529,12 +630,14 @@ def malware_check(path):
     say(f"Checking {os.path.basename(path)} for viruses")
     r = subprocess.run(["stoa-protect", "check", path], capture_output=True, text=True)
     if r.returncode == 1:
-        die(r.stderr.strip() or f"{os.path.basename(path)} contains malware and was quarantined.")
+        why = r.stderr.strip() or f"{os.path.basename(path)} contains malware and was quarantined."
+        report(blocked=why)
+        die(why)
     if r.returncode == 3:
         print(f"{C['y']}note:{C['0']} not virus-checked ({r.stderr.strip().removeprefix('warning: not scanned: ')})")
 
 
-def install_target(target, assume_yes=False):
+def install_target(target, assume_yes=False, engine=None, in_place=False):
     low = target.lower()
     if os.path.exists(target):
         if not low.endswith((".exe", ".msi")):  # Windows installers are checked in install_windows
@@ -542,7 +645,7 @@ def install_target(target, assume_yes=False):
         if low.endswith(".fpkg"):
             return install_bundle(target)
         if low.endswith((".exe", ".msi")):
-            return install_windows(target)
+            return add_in_place(target, engine) if in_place else install_windows(target, engine=engine)
         if low.endswith(".deb"):
             root_helper("deb-install", os.path.abspath(target))
             return ok(f"{os.path.basename(target)} installed")
@@ -566,7 +669,7 @@ def install_target(target, assume_yes=False):
         return root_helper("apt-install", target.split(":", 1)[1])
     if target.startswith(("http://", "https://")):
         with tempfile.TemporaryDirectory() as td:
-            return install_target(download(target, td), assume_yes)
+            return install_target(download(target, td), assume_yes, engine)
     app = find_app(target)
     if not app:
         die(f"'{target}' is not in the catalog. Try `fpkg search {target}`.")
@@ -582,7 +685,7 @@ def install_target(target, assume_yes=False):
     elif src == "rclone":
         install_rclone(app)
     elif src == "windows":
-        install_catalog_windows(app)
+        install_catalog_windows(app, engine)
     elif src == "bundle":
         install_target(app["download"]["url"])
     elif src == "ai-local":
@@ -619,7 +722,12 @@ def install_target(target, assume_yes=False):
         install_target(extra, assume_yes)
 
 
-def remove(name):
+def by_name(name, st):
+    """The id of an installed app, given its id or its name."""
+    return name if name in st else next((i for i, r in st.items() if r["name"].lower() == name.lower()), name)
+
+
+def remove(name, delete_data=False):
     app = find_app(name)
     st = load_state()
     if app and app["source"] in ("apt", "apt-repo"):
@@ -628,17 +736,18 @@ def remove(name):
     if app and app["source"] == "flatpak":
         run(["flatpak", "--user", "uninstall", "-y", app["flatpak"]])
         return ok(f"{app['name']} removed")
-    key = app["id"] if app else name
+    key = app["id"] if app else by_name(name, st)
     info = st.get(key)
     if not info:
         die(f"{name} is not installed")
     src = info["source"]
     if src == "windows":
-        for p in info.get("shortcuts", []) + [info.get("launcher")]:
-            if p and os.path.exists(p):
-                os.remove(p)
-        shutil.rmtree(info["bottle"], ignore_errors=True)
-    elif src == "webapp":
+        try:
+            winapps.uninstall(key, delete_data, say)
+        except winapps.WinError as e:
+            die(str(e))
+        return ok(f"{info['name']} removed")
+    if src == "webapp":
         p = os.path.join(APPS_DIR, f"fpkg-webapp-{key}.desktop")
         if os.path.exists(p):
             os.remove(p)
@@ -705,6 +814,10 @@ def update(args):
         say(f"Updating {info['name']} {info.get('version')} -> {latest['version']}")
         with tempfile.TemporaryDirectory() as td:
             install_target(download(latest["url"], td))
+    try:
+        winapps.update_proton(say, progress)
+    except winapps.WinError as e:
+        print(f"{C['y']}!{C['0']} {e}")
     st = load_state()
     cat = catalog()
     for app_id, info in st.items():
@@ -775,14 +888,40 @@ def cmd_info(args):
     print(yaml.safe_dump({**app, "installed": is_installed(app)}, sort_keys=False))
 
 
+def engine_options(parser):
+    g = parser.add_mutually_exclusive_group()
+    for e in winapps.ENGINES:
+        g.add_argument(f"--{e}", dest="with_engine", action="store_const", const=e,
+                       help=f"run it with {e.capitalize()} (default: what suits it)")
+
+
+def cmd_engine(args):
+    app_id = by_name(args.name, load_state())
+    rec = winapps.program(app_id)
+    if not rec:
+        die(f"{args.name} isn't a Windows program that Stoa installed")
+    if args.engine and args.engine != rec.get("engine", "wine"):
+        try:
+            winapps.set_engine(app_id, args.engine, say, progress)
+        except winapps.WinError as e:
+            die(str(e))
+        ok(f"{rec['name']} runs with {args.engine.capitalize()} from now on")
+    else:
+        print(f"{rec['name']} runs with {rec.get('engine', 'wine').capitalize()}")
+
+
 def main():
     p = argparse.ArgumentParser(prog=os.path.basename(sys.argv[0]) or "stoa", description="Stoa package manager")
     sp = p.add_subparsers(dest="cmd", required=True)
     s = sp.add_parser("install", help="install apps, files or URLs")
     s.add_argument("targets", nargs="+")
     s.add_argument("-y", "--yes", action="store_true")
+    s.add_argument("--in-place", action="store_true", help="a .exe that needs no installing: only add it to the menu")
+    engine_options(s)
     s = sp.add_parser("remove", help="remove an app")
     s.add_argument("names", nargs="+")
+    s.add_argument("--delete-data", action="store_true",
+                   help="also delete a Windows program's saved games and settings")
     s = sp.add_parser("search", help="search the catalog")
     s.add_argument("term", nargs="?")
     s = sp.add_parser("list", help="list installed apps")
@@ -793,9 +932,15 @@ def main():
     s = sp.add_parser("updates", help="show available updates")
     s.add_argument("--count", action="store_true")
     s.add_argument("--waybar", action="store_true")
-    s = sp.add_parser("run", help="run a Windows .exe without installing")
-    s.add_argument("file")
-    s.add_argument("--bottle")
+    for cmd, text in (("run", "run a Windows .exe without installing"), ("prepare", None)):
+        s = sp.add_parser(cmd, **({"help": text} if text else {}))   # prepare: everything but starting it
+        s.add_argument("--bottle", help="id of the installed program it belongs to")
+        engine_options(s)
+        s.add_argument("file")
+        s.add_argument("args", nargs=argparse.REMAINDER)
+    s = sp.add_parser("engine", help="run an installed Windows program with Wine or Proton from now on")
+    s.add_argument("name")
+    s.add_argument("engine", nargs="?", choices=winapps.ENGINES)
     s = sp.add_parser("pack", help="create a .fpkg package")
     s.add_argument("input", help="installer (.exe/.msi) or directory/binary for native apps")
     s.add_argument("--name")
@@ -807,18 +952,20 @@ def main():
     s.add_argument("--exec", help="program to launch (Windows path like 'C:/Program Files/App/app.exe')")
     s.add_argument("--winetricks", help="comma separated winetricks verbs, e.g. vcrun2019,corefonts")
     s.add_argument("--arch", default="win64", choices=["win64", "win32"])
+    s.add_argument("--engine", choices=winapps.ENGINES, help="proton for games and .NET programs (default: wine)")
     s.add_argument("--portable", action="store_true", help="the .exe is the app itself (no installer)")
     s.add_argument("--icon")
     s.add_argument("--update-url", help="URL of a JSON document {version, url} announcing new releases")
     s.add_argument("-o", "--output")
     a = p.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # Cancel in a window: tidy up on the way out
 
     if a.cmd == "install":
         for t in a.targets:
-            install_target(t, a.yes)
+            install_target(t, a.yes, a.with_engine, a.in_place)
     elif a.cmd == "remove":
         for n in a.names:
-            remove(n)
+            remove(n, a.delete_data)
     elif a.cmd == "search":
         cmd_search(a)
     elif a.cmd == "list":
@@ -829,8 +976,10 @@ def main():
         update(a)
     elif a.cmd == "updates":
         updates(a)
-    elif a.cmd == "run":
-        run_windows(a.file, a.bottle)
+    elif a.cmd in ("run", "prepare"):
+        sys.exit(run_windows(a.file, a.args, a.bottle, a.with_engine, a.cmd == "prepare"))
+    elif a.cmd == "engine":
+        cmd_engine(a)
     elif a.cmd == "pack":
         pack(a)
 
