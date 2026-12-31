@@ -6,8 +6,14 @@ border-radius=10
 border-size=1
 padding=12
 default-timeout=6000
+width=340
+height=240
 anchor=bottom-right
 margin=10
+
+# What needs someone stays until it's clicked.
+[urgency=critical]
+default-timeout=0
 
 [mode=do-not-disturb]
 invisible=1
