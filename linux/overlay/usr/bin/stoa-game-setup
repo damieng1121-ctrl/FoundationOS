@@ -170,11 +170,14 @@ def steam_libraries():
 
 def find_jka_base():
     """The game's base folder (holding assets0.pk3), from Steam, GOG/Heroic or ~/Games."""
-    candidates = [os.path.join(lib, "steamapps/common/Jedi Academy/GameData/base") for lib in steam_libraries()]
-    candidates += glob.glob(os.path.join(HOME, "Games/**/GameData/base"), recursive=True)
-    for c in candidates:
+    for lib in steam_libraries():
+        c = os.path.join(lib, "steamapps/common/Jedi Academy/GameData/base")
         if os.path.exists(os.path.join(c, "assets0.pk3")):
             return c
+    # Not glob("**"): that follows links, and a Windows game's drive Z: is a link to the whole PC
+    for cur, _dirs, files in os.walk(os.path.join(HOME, "Games")):
+        if "assets0.pk3" in files and cur.lower().endswith("/gamedata/base"):
+            return cur
     return None
 
 
