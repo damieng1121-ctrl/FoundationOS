@@ -21,7 +21,8 @@ APT = ["apt-get", "-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Op
 EXTRAS = ["gir1.2-vte-2.91",   # draws the text in stoa-terminal, which opens foot without it
           "gnome-disk-utility", "baobab",   # stoa-drives opens these: partitions and checking, what takes up space
           "exfatprogs",   # formats USB sticks for every PC, TV and console
-          "restic", "avahi-utils"]   # stoa-backup: makes the backups, finds a NAS on the network
+          "restic", "avahi-utils",   # stoa-backup: makes the backups, finds a NAS on the network
+          "zstd"]   # packs the files the PC starts from; without it that's done with gzip, which unpacks more slowly
 
 
 def sh(cmd):
