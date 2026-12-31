@@ -341,8 +341,10 @@ def main():
         os.execvp("stoa-users", ["stoa-users"])
     if len(sys.argv) > 1 and sys.argv[1] in ("drives", "storage"):
         os.execvp("stoa-drives", ["stoa-drives"])
+    if len(sys.argv) > 1 and sys.argv[1] == "backup":
+        os.execvp("stoa-backup", ["stoa-backup"])
     win = Gtk.Window(title="Stoa Settings")
-    win.set_default_size(*ui.fit_size(640, 460))
+    win.set_default_size(*ui.fit_size(640, 800))   # all tiles, or as many as the screen has room for
     win.set_icon_name("stoa")
     win.connect("destroy", Gtk.main_quit)
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -366,7 +368,9 @@ def main():
         else:
             b.connect("clicked", lambda *_: pick_wallpaper(win))
         grid.add(b)
-    box.pack_start(grid, True, True, 0)
+    scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+    scroll.add(grid)
+    box.pack_start(scroll, True, True, 0)
     ver = open("/usr/share/stoa/VERSION").read().strip() if os.path.exists("/usr/share/stoa/VERSION") else "?"
     kernel = os.uname().release
     kname = f"Stoa kernel {kernel}" if "stoa" in kernel else f"Linux {kernel}"
