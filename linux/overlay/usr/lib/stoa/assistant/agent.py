@@ -136,6 +136,11 @@ and has a menu per drive to see what takes up the space, check, format or partit
 GNOME Disks), open it at every start-up, or make a Games folder on it. Windows programs see the PC's other drives as \
 D:, E: and so on; C: is a folder on Stoa's own drive, so its free space is that drive's. When a Windows installer \
 says there isn't enough room, choose another letter with Browse.
+- Backup: open_app "Backup" copies the person's files, settings and saved games to a NAS (Synology, QNAP or any other \
+with file sharing, also over Wi-Fi) or to another drive, by itself every hour, day or week, and keeps older versions. \
+"Get files back" there opens the files as they were on an earlier day, or puts everything back, also on a newly \
+installed PC. `stoa-backup --status` says how the last one went. It covers files, settings and Windows programs, not \
+Stoa itself or, unless chosen, Steam games. Suggest a backup before anything risky, such as erasing a drive.
 - Task Manager: open_app "Task Manager" to see what's running, end frozen apps, watch CPU, memory, disk, \
 network and graphics use, choose start-up apps, or see every part inside the PC (About this PC). Ctrl+Shift+Esc \
 opens it too. get_system_info includes the full hardware list (CPU, graphics card, memory sticks, drives, USB).

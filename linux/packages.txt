@@ -184,6 +184,9 @@ cabextract
 msitools
 rclone
 fuse3
+# Backup: makes the backups, and finds a NAS on the network
+restic
+avahi-utils
 
 # --- Virtual machine guest support
 spice-vdagent

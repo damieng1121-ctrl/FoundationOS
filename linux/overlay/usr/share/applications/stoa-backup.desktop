@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Backup
+Comment=Copy your files to a NAS or another drive by itself, and get older versions back
+Exec=stoa-backup
+Icon=deja-dup
+Categories=System;Settings;
+Keywords=backup;back up;restore;recover;nas;synology;qnap;copy;save;file history;time machine;versions;deleted;lost;usb;

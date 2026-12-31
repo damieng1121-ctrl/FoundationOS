@@ -307,6 +307,7 @@ TILES = [
     ("Install updates now", "software-update-available", ["stoa-updates"]),
     ("Files", "system-file-manager", ["thunar"]),
     ("Drives", "drive-harddisk", ["stoa-drives"]),
+    ("Backup", "deja-dup", ["stoa-backup"]),
     ("Terminal", "utilities-terminal", ["stoa-terminal"]),
     ("Edition", "preferences-desktop-theme", ["stoa-edition"]),
     ("Task Manager", "utilities-system-monitor", ["stoa-taskmgr"]),

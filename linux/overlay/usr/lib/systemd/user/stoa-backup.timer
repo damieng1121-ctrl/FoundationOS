@@ -1,0 +1,9 @@
+[Unit]
+Description=Stoa Backup: see every half hour whether a backup is due
+
+[Timer]
+OnStartupSec=10min
+OnUnitInactiveSec=30min
+
+[Install]
+WantedBy=timers.target

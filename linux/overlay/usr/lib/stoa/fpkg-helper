@@ -20,7 +20,8 @@ APT = ["apt-get", "-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Op
 # because an update must never fail just because one of them can't be downloaded at that moment.
 EXTRAS = ["gir1.2-vte-2.91",   # draws the text in stoa-terminal, which opens foot without it
           "gnome-disk-utility", "baobab",   # stoa-drives opens these: partitions and checking, what takes up space
-          "exfatprogs"]   # formats USB sticks for every PC, TV and console
+          "exfatprogs",   # formats USB sticks for every PC, TV and console
+          "restic", "avahi-utils"]   # stoa-backup: makes the backups, finds a NAS on the network
 
 
 def sh(cmd):
@@ -265,9 +266,11 @@ def mount_drive(uuid):
     print(mp)
 
 
-def drive_folder(uuid):
-    """Make a Games folder for the person who asks on an opened Linux drive whose top level belongs to the system, such
-    as the drive of an earlier installation. Prints where it is."""
+def drive_folder(uuid, name="Games"):
+    """Make a Games or Stoa Backup folder for the person who asks on an opened Linux drive whose top level belongs to the
+    system, such as the drive of an earlier installation. Prints where it is."""
+    if name not in ("Games", "Stoa Backup"):
+        sys.exit("unknown folder")
     dev = _dev_for(uuid)
     if not dev:
         sys.exit("That drive isn't connected.")
@@ -284,22 +287,22 @@ def drive_folder(uuid):
     top = os.open(mounts[0], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         try:
-            os.mkdir("Games", 0o755, dir_fd=top)
+            os.mkdir(name, 0o755, dir_fd=top)
         except FileExistsError:
             pass
         # Whoever put something else there under this name doesn't get to choose what is handed over.
-        games = os.open("Games", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=top)
+        folder = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=top)
         try:
-            if os.fstat(games).st_uid != uid and os.listdir(games):
-                sys.exit("There's a Games folder on that drive already, and it belongs to someone else.")
-            os.fchown(games, uid, gid)
+            if os.fstat(folder).st_uid != uid and os.listdir(folder):
+                sys.exit(f"There's a “{name}” folder on that drive already, and it belongs to someone else.")
+            os.fchown(folder, uid, gid)
         finally:
-            os.close(games)
+            os.close(folder)
     except OSError as e:
         sys.exit(f"The folder couldn't be made: {e.strerror}.")
     finally:
         os.close(top)
-    print(os.path.join(mounts[0], "Games"))
+    print(os.path.join(mounts[0], name))
 
 
 # What a drive can be erased for: its type in a GPT and in an MBR partition table, and how long its name may be
@@ -664,7 +667,7 @@ def main():
     elif op == "mount-drive" and args:
         mount_drive(args[0])
     elif op == "drive-folder" and args:
-        drive_folder(args[0])
+        drive_folder(*args[:2])
     elif op == "format-drive" and len(args) >= 5:
         format_drive(*args[:5], always="--always" in args[5:])
     elif op == "edition" and args:

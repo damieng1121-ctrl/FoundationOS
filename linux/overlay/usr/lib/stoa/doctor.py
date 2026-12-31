@@ -350,6 +350,20 @@ def check_razer():
     return offer and Issue("razer", *offer, "tip", "Set up the lights", once=True)
 
 
+def check_backup():
+    import backup
+    conf = backup.load()
+    if not conf.get("to"):
+        return Issue("backup", "Your files aren't backed up", "If this PC's drive fails, everything on it is lost. Backup keeps a "
+                     "copy on a NAS or another drive, up to date by itself.", "tip", "Set up a backup")
+    st = backup.state()
+    wrong = backup.trouble(conf, st) if conf.get("on", True) else None
+    if wrong:
+        last = time.strftime("%d %B %Y", time.localtime(st["last"])).lstrip("0") if st.get("last") else ""
+        return Issue("backup", "Your files aren't being backed up", wrong + (f" The last backup is from {last}." if last else ""),
+                     "warning", "Open Backup", "Backup: " + json.dumps(st.get("error") or {}))
+
+
 def check_restart():
     import sessionenv
     update = sessionenv.nvidia_update()
@@ -405,12 +419,12 @@ def check_shell_crashes():
 
 
 CHECKS = [check_flatpak_gl, check_shell_crashes, check_sign_in, check_graphics, check_graphics_engine, check_restart, check_disk, check_packages, check_services, check_internet, check_audio, check_memory,
-          check_temperature, check_virus_signatures, check_crashes, check_razer]
+          check_temperature, check_virus_signatures, check_crashes, check_backup, check_razer]
 NAMES = {"check_flatpak_gl": "Graphics for apps", "check_graphics": "Graphics", "check_graphics_engine": "Graphics engine", "check_restart": "Security updates", "check_disk": "Storage space", "check_packages": "Software updates", "check_services": "System services",
          "check_internet": "Internet", "check_audio": "Sound", "check_memory": "Memory",
          "check_temperature": "Temperature", "check_virus_signatures": "Virus protection",
          "check_crashes": "App crashes", "check_shell_crashes": "Desktop",
-         "check_sign_in": "Signing in", "check_razer": "Razer lights"}
+         "check_sign_in": "Signing in", "check_razer": "Razer lights", "check_backup": "Backup"}
 
 
 def run_checks():
@@ -519,6 +533,9 @@ def fix(issue_id):
     if issue_id == "flatpak-gl":
         ok, msg = get_nvidia_addons()
         return ok, "Done - close Steam completely and open it again." if ok else f"That didn't work: {msg}"
+    if issue_id == "backup":
+        subprocess.Popen(["stoa-backup"], start_new_session=True)
+        return True, "Backup is open."
     if issue_id == "razer":
         import razer
         _ensure_polkit_agent()
@@ -599,6 +616,8 @@ def _quiet():
 
 def _say_it(issue, state):
     """Each problem once a day. Tips never, or just once if they're worth it."""
+    if issue["id"] == "backup":
+        return False   # its timer has said so already
     said = state.get(issue["id"], 0)
     return issue["once"] and not said if issue["severity"] == "tip" else time.time() - said >= 86400
 

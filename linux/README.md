@@ -261,6 +261,33 @@ deleting their files) and turn on automatic sign-in. Everyone gets their own fil
 power menu has **Switch user**, which leaves your apps running while someone else signs in. Stoa always keeps at
 least one administrator, and you can't remove or demote yourself.
 
+## Backup
+
+**Backup** (`stoa-backup`, also in Settings) keeps a copy of your files on a NAS or another drive, by itself:
+
+- **To a NAS** such as a Synology: Stoa finds it on the network, or you type its name or address. You sign in with
+  the user name and password of the NAS and choose a shared folder. Its file sharing (SMB) has to be on.
+- **To another drive**: a USB drive, or another drive in the PC. It can stay unplugged between backups.
+- **What's in it:** everything in your home folder with settings, saved games and Windows programs, without caches
+  and the Bin. Steam games are left out unless you want them, because Steam can download them again. Folders from
+  other drives can be added.
+- **When:** every hour, day or week, but never during a game or on battery. Only what changed is sent.
+- **Older versions stay:** every day for a month, then every month for two years. *Get files back* opens them as
+  ordinary folders, or puts everything back, also on a new PC: Stoa then offers to install the missing apps.
+- **If something's wrong**, Stoa says so: a notification, Task Manager > Health and the window itself. Once a week it
+  checks that the backup can still be read, and repairs what was damaged.
+- **It isn't a copy of the whole system.** After a new drive you install Stoa first, then put your files back.
+
+The copies are made by [restic](https://restic.net), always encrypted. The key is in the backup's folder, so whoever can
+open that folder can read the backup, unless you lock it with a password of your own. `READ ME.txt` in there says how to
+get the files back without Stoa. The code is in `/usr/lib/stoa/backup.py`.
+
+## Drives
+
+**Drives** (`stoa-drives`, also in Settings) shows the drives of this PC, what's on them and how full they are. It opens
+them, also at every start, makes a folder for games, formats USB sticks and shows which letter Windows programs see
+(their C: is a folder on Stoa's own drive). **Disk Utility** and **Disk Space** open from there.
+
 ## Printing and scanning
 
 Printers on your network (Wi-Fi/Ethernet) and most USB printers appear automatically - modern printers

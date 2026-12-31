@@ -1,0 +1,13 @@
+[Unit]
+Description=Stoa Backup: copy what's new to the NAS or drive that was chosen in Backup
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/stoa-backup --due
+Nice=19
+IOSchedulingClass=idle
+# A notification stays on the screen after the backup has ended. When the PC is switched off, the backup stops tidily.
+KillMode=process
+TimeoutStopSec=30
+# A NAS that's off isn't a fault of this PC. Backup itself says so when that lasts too long.
+SuccessExitStatus=1
