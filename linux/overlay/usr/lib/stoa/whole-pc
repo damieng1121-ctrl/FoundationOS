@@ -1,0 +1,255 @@
+#!/usr/bin/python3 -I
+"""The part of Backup that may read and write everything: it backs up the whole PC, and puts it back onto an empty drive.
+
+  whole-pc on         let the person who asks have this PC backed up (needs the administrator password, this once)
+  whole-pc off        take that back
+  whole-pc run        back it up now, to where that person chose in Backup
+  whole-pc disks      JSON: the drives that a PC can be put back onto
+  whole-pc put-back   do that. On its input, as one line of JSON: {"to", "name", "key": where the backup is, "version",
+                      "size": bytes, "disk": the drive, which is erased, "password", "recovery": to encrypt it}
+
+Progress comes as lines of JSON. run and put-back stop when their input is closed.
+"""
+import contextlib
+import json
+import os
+import pwd
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+RUN = "/run/stoa-whole-pc"
+if __name__ == "__main__" and os.geteuid() == 0:   # backup.py would take root's home and /tmp otherwise
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        os.environ.pop(name, None)
+    os.environ.update(XDG_RUNTIME_DIR=RUN, HOME="/root", PATH="/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C.UTF-8")
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import backup  # noqa: E402
+import drives  # noqa: E402
+import newdrive  # noqa: E402
+from backup import Problem  # noqa: E402
+from newdrive import NewDrive, Stopped, Trouble, lsblk, out, table, walk  # noqa: E402
+
+CACHE = "/var/cache/stoa-backup"
+FACTS = "var/lib/stoa/whole-pc.json"   # about the PC, for when it's put back. It's in the backup itself
+DPKG = "/var/lib/dpkg"
+LINUX = ("ext4", "ext3", "btrfs", "xfs", "f2fs")
+
+
+# ---------------------------------------------------------------- who
+
+def person():
+    """Whoever asked for this."""
+    return pwd.getpwuid(int(os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID") or 0))
+
+
+def as_person(who, *cmd):
+    return ["setpriv", f"--reuid={who.pw_uid}", f"--regid={who.pw_gid}", "--init-groups", *cmd]
+
+
+def allowed():
+    """Who may have the whole PC backed up: their numbers."""
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        with open(backup.WHOLE_ALLOWED) as f:
+            return set(json.load(f).get("uids", []))
+    return set()
+
+
+def allow(yes):
+    uids = allowed() | {person().pw_uid} if yes else allowed() - {person().pw_uid}
+    os.makedirs(os.path.dirname(backup.WHOLE_ALLOWED), exist_ok=True)
+    with open(backup.WHOLE_ALLOWED, "w") as f:
+        json.dump({"uids": sorted(uids)}, f)
+
+
+# ---------------------------------------------------------------- where the backup is
+
+def repository(conf, who):
+    """restic's options for a backup. Only its owner's rights are used there, never root's: it's their NAS or folder."""
+    to = backup.place(conf["to"])
+    if to.kind == "drive":   # that person has opened it just now
+        to.path = next((v["mount"] for d in drives.drives() for v in d["volumes"] if v["uuid"] == to.conf["uuid"]), None)
+        if not to.path:
+            raise Problem("away", f"{to.title()[0].upper()}{to.title()[1:]} isn't connected.")
+    where = to.repository(conf["name"]).removeprefix("rclone:")
+    return to, ["-r", "rclone:" + where, "-o", "rclone.program=" + " ".join(as_person(who, "rclone"))]
+
+
+def restic(to, key, cmd, line):
+    """Run it until it ends or nobody listens any more. Returns its exit code and what it complained about."""
+    p = subprocess.Popen(["restic", *cmd], env=dict(to.env(), RCLONE_CONFIG="/notfound", RESTIC_PASSWORD=key, RESTIC_PROGRESS_FPS="2"),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    errors = []
+    reader = threading.Thread(target=lambda: errors.append(p.stderr.read()), daemon=True)
+    reader.start()
+    with newdrive.window.watches(p):
+        for text in p.stdout:
+            line(text)
+        reader.join()
+        rc = p.wait()
+    return rc, errors[0]
+
+
+# ---------------------------------------------------------------- backing up
+
+def own_places():
+    """Where Stoa's own drives are open: / and what else is part of the system, such as /boot and /home."""
+    with open("/proc/self/mountinfo") as f:
+        open_now = {ln.split(" ")[4]: ln.split(" - ")[1].split(" ")[0] for ln in f}
+    more = [f[1] for f, _line in table("/etc/fstab") if f and len(f) > 2 and open_now.get(f[1]) in LINUX and
+            not re.match(r"/($|mnt/|media/|run/|tmp($|/)|boot/efi)", f[1])]
+    return ["/", *sorted(more)]
+
+
+def describe(places):
+    """What can't be seen in the files themselves: which drives they were on."""
+    parents, ids, disk = {}, set(), {}
+    for d, parent in walk(lsblk()):
+        for c in d.get("children") or []:
+            parents[c["path"]] = d
+        if d.get("mountpoint") in places:
+            while d:   # with encryption, there's a part of the drive under what's open
+                ids |= {d["uuid"]} if d.get("uuid") else set()
+                ids |= {d["name"]} if d.get("type") in ("crypt", "lvm") else set()
+                d = parents.get(d["path"])
+            if parent:
+                disk = {"name": (parent.get("model") or "").strip(), "size": int(parent["size"])}
+
+    def read(path):
+        with contextlib.suppress(OSError):
+            with open(path) as f:
+                return f.read().strip()
+        return ""
+    facts = {"host": socket.gethostname(), "stoa": read("/usr/share/stoa/VERSION"), "uefi": newdrive.is_uefi(), "disk": disk,
+             "model": " ".join(filter(None, (read("/sys/class/dmi/id/sys_vendor"), read("/sys/class/dmi/id/product_name")))),
+             "places": places, "ids": sorted(ids), "swap": backup.swap_files(), "made": time.time(),
+             "encrypted": any(d.get("type") == "crypt" and d.get("mountpoint") == "/" for d, _ in walk(lsblk())),
+             "keyboard": newdrive.keyboard(), "can_encrypt": os.path.exists("/" + newdrive.CRYPT_HOOK)}
+    os.makedirs("/" + os.path.dirname(FACTS), exist_ok=True)
+    with open("/" + FACTS, "w") as f:
+        json.dump(facts, f, indent=1)
+    return facts
+
+
+def installing():
+    """Is something being installed or removed right now?"""
+    with contextlib.suppress(OSError):
+        locks = {os.stat(os.path.join(DPKG, n)).st_ino for n in ("lock", "lock-frontend") if os.path.exists(os.path.join(DPKG, n))}
+        with open("/proc/locks") as f:
+            return any(int(ln.split()[-3].rpartition(":")[2]) in locks for ln in f if "->" not in ln)
+    return False
+
+
+def wait_for_installs(minutes=15):
+    """Half an update isn't worth a backup."""
+    end = time.time() + minutes * 60
+    while installing():
+        if time.time() > end:
+            raise Problem("later", "Something is being installed on this PC, so Stoa backs the whole PC up a little later.")
+        time.sleep(5)
+
+
+def run():
+    who = person()
+    if who.pw_uid not in allowed():
+        raise Problem("allow", "Stoa isn't allowed to back up the whole PC. Choose it again in Backup, under “Change…”.")
+    newdrive.window.listen()
+    settings = os.path.join(who.pw_dir, ".config/stoa/backup.json")
+    conf = json.loads(subprocess.run(as_person(who, "cat", settings), capture_output=True, text=True, check=True).stdout)
+    to, there = repository(conf, who)
+    places = own_places()
+    homes = [u.pw_dir for u in pwd.getpwall() if 1000 <= u.pw_uid < 60000 and os.path.isdir(u.pw_dir)] + ["/root"]
+    rules = os.path.join(RUN, "left-out")
+    with open(rules, "w") as f:
+        f.write("\n".join(backup.left_out_whole(conf, homes, [p for p, _size in backup.swap_files()])) + "\n")
+    os.makedirs(CACHE, mode=0o700, exist_ok=True)
+
+    def changed():
+        with contextlib.suppress(OSError):
+            return os.stat(os.path.join(DPKG, "status")).st_mtime_ns
+
+    for again in (True, False):
+        wait_for_installs()
+        facts, before = describe(places), changed()
+        rc, err = restic(to, conf["key"], [*there, "--cache-dir", CACHE, "--cleanup-cache", "backup", "--json", "--one-file-system",
+                                          "--exclude-caches", "--exclude-file", rules, "--tag", backup.WHOLE, "--group-by", "tags",
+                                          "--host", facts["host"], *places], lambda text: print(text, end="", flush=True))
+        if rc not in (0, 3):
+            raise backup._human_error(err, to)
+        if changed() == before or not again:   # otherwise something was installed meanwhile
+            break
+    out(message_type="facts", **{k: facts[k] for k in ("host", "stoa", "uefi", "disk", "model", "encrypted", "keyboard",
+                                                     "can_encrypt")})
+
+
+# ---------------------------------------------------------------- putting it back
+
+def put_back():
+    asked, who = json.loads(sys.stdin.readline()), person()
+    newdrive.window.listen()
+    to, there = repository(asked, who)
+    disk = newdrive.check(asked["disk"], int(asked.get("size") or 0))
+    if to.kind == "drive" and newdrive.disk_of(newdrive.mounted_source(to.path)) == disk["path"]:
+        raise Trouble("The backup itself is on that drive. Pick another one.")
+    out(progress=0, step="Preparing the drive")
+    told, missing, total = 0, [], 0
+
+    def line(text):
+        nonlocal told, total
+        with contextlib.suppress(ValueError):
+            m = json.loads(text)
+            total = m.get("total_bytes") or total
+            if m.get("message_type") == "status" and time.time() - told > 0.7:
+                told = time.time()
+                out(progress=round(2 + 88 * m.get("percent_done", 0), 1), step="Putting everything back",
+                    done_bytes=m.get("bytes_restored", 0), total_bytes=total)
+    with NewDrive(disk["path"], asked.get("password"), asked.get("recovery")) as new:
+        cache = os.path.join(new.root, ".stoa-putting-back")
+        rc, err = restic(to, asked["key"], [*there, "--cache-dir", cache, "restore", asked["version"], "--target", new.root, "--sparse",
+                                           "--json", "--no-lock"], line)
+        subprocess.run(["rm", "-rf", cache])
+        if rc:
+            missing = re.findall(r"ignoring error for (.+?): ", err)
+            wrong = backup._human_error(err, to)
+            if not missing or len(missing) > 200 or wrong.code not in ("other", "readonly"):
+                raise Trouble("The drive is full. Pick a bigger one." if wrong.code == "full" else wrong.text)
+        facts = {}
+        with contextlib.suppress(OSError, ValueError):
+            with open(os.path.join(new.root, FACTS)) as f:
+                facts = json.load(f)
+        if not os.path.exists(os.path.join(new.root, "usr/lib/stoa")):
+            raise Trouble("That backup isn't of a whole PC.")
+        result = new.finish(facts, lambda percent, step: out(progress=round(91 + percent * 0.09, 1), step=step))
+    out(progress=100, step="Done", done=True, uefi=result["uefi"], note=result["note"], target_model=disk["model"], target=disk["path"],
+        host=facts.get("host"), missing=missing[:50])
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit("whole-pc must run as root (Backup starts it).")
+    op = sys.argv[1] if len(sys.argv) == 2 else ""
+    try:
+        if op in ("on", "off"):
+            allow(op == "on")
+        elif op == "run":
+            run()
+        elif op == "disks":
+            print(json.dumps({"disks": newdrive.disks(), "uefi": newdrive.is_uefi()}))
+        elif op == "put-back":
+            put_back()
+        else:
+            sys.exit(__doc__)
+    except Stopped:
+        out(message_type="stopped", stopped=True)
+        sys.exit(4)
+    except (Problem, Trouble) as e:
+        out(message_type="problem", code=getattr(e, "code", "other"), text=str(e), detail=getattr(e, "detail", ""), error=str(e))
+        sys.exit(5)
+
+
+if __name__ == "__main__":
+    main()

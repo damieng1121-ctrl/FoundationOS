@@ -10,9 +10,8 @@ import subprocess
 import sys
 import threading
 
-HERE = os.path.dirname(os.path.realpath(__file__))
-# Also works when started from an installed Stoa's drive mounted under an older USB stick (…/usr/bin/stoa-move-system).
-LIB = "/usr/lib/stoa" if os.path.exists("/usr/lib/stoa/move-system") else os.path.normpath(os.path.join(HERE, "../lib/stoa"))
+# Its own folder, and not /usr/lib/stoa: it also works from an installed Stoa's drive that an older USB stick has opened.
+LIB = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), "../lib/stoa"))
 HELPER = os.path.join(LIB, "move-system")
 sys.path.insert(0, LIB)
 
@@ -21,255 +20,195 @@ import gi  # noqa: E402
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk  # noqa: E402
 
+import newdrive_ui as nd  # noqa: E402
 import stoa_ui as ui  # noqa: E402
+from drives import human  # noqa: E402
+from newdrive_ui import label, words  # noqa: E402
+
+css = ui.css
 
 
-def gb(n):
-    return f"{n / 1e9:.0f} GB" if n >= 1e10 else f"{n / 1e9:.1f} GB"
+def button(text, clicked, style="f-ghost"):
+    b = css(Gtk.Button(label=text), style)
+    b.connect("clicked", lambda *_: clicked())
+    return b
 
 
-def is_live():
-    try:
-        return "boot=casper" in open("/proc/cmdline").read().split() or os.environ.get("STOA_LIVE") == "1"
-    except OSError:
-        return False
-
-
-class App:
+class Window(Gtk.Window):
     def __init__(self):
-        ui.apply_css()
-        self.win = Gtk.Window(title="Move Stoa to another drive")
-        self.win.set_default_size(*ui.fit_size(820, 640))
-        self.win.set_icon_name("drive-harddisk")
-        ui.css(self.win, "f-dark")
-        self.win.connect("destroy", Gtk.main_quit)
-        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        self.box.set_border_width(24)
-        self.win.add(self.box)
-        self.source = self.target = None
-        self.win.show_all()
-        if not is_live():
-            self.not_live()
-        else:
-            self.loading()
+        super().__init__(title="Move Stoa to another drive", icon_name="drive-harddisk")
+        css(self, "f-dark")
+        self.set_default_size(*ui.fit_size(760, 680))
+        self.passwords = {}      # of encrypted drives
+        self.source = self.targets = self.data = None
+        self.copying = self.asking = None
+        self.connect("delete-event", lambda *_: self.stop() if self.copying else False)
+        self.connect("destroy", Gtk.main_quit)
+        (self.scan if ui.is_live() else self.not_live)()
+        self.show_all()
 
-    def clear(self):
-        for c in self.box.get_children():
-            c.destroy()
+    def page(self, title, text="", *buttons):
+        if self.get_child():
+            self.get_child().destroy()
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, border_width=22)
+        outer.pack_start(label(title, "f-title"), False, False, 0)
+        if text:
+            outer.pack_start(words(text, "f-muted"), False, False, 0)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        scroll.add(self.box)
+        outer.pack_start(scroll, True, True, 0)
+        self.message = words("", "f-muted")
+        outer.pack_start(self.message, False, False, 0)
+        foot = Gtk.Box(spacing=8)
+        for b in reversed(buttons):
+            foot.pack_end(b, False, False, 0)
+        outer.pack_start(foot, False, False, 0)
+        self.add(outer)
+        outer.show_all()
 
-    def title(self, text, sub=None):
-        self.box.pack_start(ui.css(Gtk.Label(label=text, xalign=0), "f-title"), False, False, 0)
-        if sub:
-            self.box.pack_start(ui.css(Gtk.Label(label=sub, xalign=0, wrap=True), "f-muted"), False, False, 0)
+    def put(self, *widgets):
+        for w in widgets:
+            self.box.pack_start(w, False, False, 0)
+            w.show_all()
+        return widgets[-1]
 
     def not_live(self):
-        self.clear()
-        self.title("Start from your Stoa USB stick first",
-                   "Stoa can't safely copy itself while it's running, so moving it is done from the USB stick:")
-        for line in ("1.  Put your Stoa USB stick in and restart, choosing the USB stick in the start-up menu.",
-                     "2.  On the USB stick's desktop, open the Stoa menu and choose Move Stoa to another drive.",
-                     "3.  Pick the new drive. Everything on it is erased, so copy off anything you need first.",
-                     "Your apps, settings and files all come with you - nothing to reinstall. The drive Stoa is on "
-                     "now isn't changed, so it's there as a fallback until you're happy."):
-            self.box.pack_start(Gtk.Label(label=line, xalign=0, wrap=True), False, False, 0)
-        close = ui.css(Gtk.Button(label="Close", halign=Gtk.Align.END), "f-primary")
-        close.connect("clicked", lambda *_: self.win.destroy())
-        self.box.pack_end(close, False, False, 0)
-        self.box.show_all()
+        self.page("Start from your Stoa USB stick first", "Stoa can't safely copy itself while it's running, so this is done from the "
+                  "USB stick:", button("Close", self.destroy, "f-primary"))
+        self.put(*map(words, (
+            "1.  Put your Stoa USB stick in and restart. Choose the USB stick in the PC's start-up menu (usually F8, F11 or F12).",
+            "2.  On the USB stick's desktop, open the Stoa menu and choose Move Stoa to another drive.",
+            "3.  Pick the new drive. Everything on it is erased, so copy off anything you need first.")),
+            words("Your apps, settings and files all come with you, so there's nothing to install again. The drive that Stoa is on now "
+                  "isn't changed: you can go back to it until you're happy.", "f-muted"))
 
-    def loading(self):
-        self.clear()
-        self.title("Looking for Stoa and your drives…")
-        sp = Gtk.Spinner()
-        sp.start()
-        self.box.pack_start(sp, False, False, 20)
-        self.box.show_all()
+    def scan(self):
+        self.page("Looking for Stoa and your drives…")
+        self.put(Gtk.Spinner(active=True))
 
         def work():
-            r = subprocess.run(["pkexec", HELPER, "scan"], capture_output=True, text=True)
+            r = subprocess.run(["pkexec", HELPER, "scan"], input=json.dumps(self.passwords) + "\n", capture_output=True, text=True)
             try:
                 data = json.loads(r.stdout)
             except ValueError:
                 data = {"error": (r.stderr or "The drive check didn't start.").strip()[-300:]}
-            GLib.idle_add(self.choose, data)
+            GLib.idle_add(lambda: self.choose(data) and False)
         threading.Thread(target=work, daemon=True).start()
 
     def choose(self, data):
-        self.clear()
         if data.get("error"):
-            self.title("Couldn't check the drives", data["error"])
-            return self.box.show_all()
-        installs = [i for i in data["installs"] if not i["encrypted"]]
-        if not installs:
-            self.title("No installed Stoa found",
-                       "Stoa looked on every drive and didn't find an installed Stoa to move. "
-                       "(Encrypted installs can't be moved yet.)")
-            return self.box.show_all()
-        self.data = data
-        self.title("Move Stoa to another drive",
-                   "Copies Stoa with all your apps, settings and files to a new drive, then starts from there. "
-                   "Nothing to reinstall, and the drive Stoa is on now isn't changed.")
-        self.box.pack_start(ui.css(Gtk.Label(label="Stoa to move", xalign=0), "f-h2"), False, False, 6)
-        group = None
+            self.page("Couldn't check the drives", data["error"], button("Try again", self.scan, "f-primary"))
+            return
+        self.data, installs = data, data["installs"]
+        wanted = self.source["root"] if self.source else None
+        self.source = self.targets = None
+        if not installs and not data["locked"]:
+            self.page("No installed Stoa found", "Stoa looked on every drive in this PC and didn't find an installed Stoa to move.",
+                      button("Look again", self.scan))
+            return
+        self.page("Move Stoa to another drive", "Copies Stoa with all your apps, settings and files onto a new drive, and then starts from "
+                  "there. The drive that Stoa is on now isn't changed.", button("Look again", self.scan),
+                  button("Move Stoa…", self.confirm, "f-primary"))
+        self.put(label("The Stoa to move", "f-h2"))
+        group, chosen = None, next((i for i in installs if i["root"] == wanted), installs[0] if installs else None)
         for i in installs:
-            rb = Gtk.RadioButton.new_with_label_from_widget(
-                group, f"{i['name']} on {i['disk_model'] or i['disk']} ({i['disk']}) - {gb(i['used'])} used")
-            group = group or rb
-            rb.connect("toggled", lambda b, i=i: b.get_active() and self.pick_source(i))
-            self.box.pack_start(rb, False, False, 0)
-        self.source = installs[0]
-        self.box.pack_start(ui.css(Gtk.Label(label="Move it to", xalign=0), "f-h2"), False, False, 6)
-        self.targets = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        sw = Gtk.ScrolledWindow(vexpand=True)
-        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        sw.add(self.targets)
-        self.box.pack_start(sw, True, True, 0)
-        self.next = ui.css(Gtk.Button(label="Move Stoa…", halign=Gtk.Align.END), "f-primary")
-        self.next.connect("clicked", lambda *_: self.confirm())
-        self.box.pack_end(self.next, False, False, 0)
-        self.fill_targets()
-        self.box.show_all()
+            name = f"{i['name']} on {i['disk_model'] or i['disk']}, {human(i['used'])} used"
+            group = Gtk.RadioButton.new_with_label_from_widget(group, name)
+            group.set_active(i is chosen)
+            group.connect("toggled", lambda b, i=i: b.get_active() and self.pick(i))
+            self.put(group)
+        for d in data["locked"]:
+            self.put(self.locked(d, d["path"] in data["wrong"]))
+        if not installs:
+            return
+        self.put(label("Move it to", "f-h2", margin_top=8))
+        self.targets, self.encrypt = nd.DriveChooser(), nd.EncryptChoice()
+        self.put(self.targets, css(self.encrypt, "f-card"))
+        self.pick(chosen)
 
-    def pick_source(self, i):
-        self.source = i
-        self.fill_targets()
+    def locked(self, d, wrong):
+        """An encrypted drive, which may have Stoa on it."""
+        entry = css(Gtk.Entry(visibility=False, placeholder_text="Its password", hexpand=True), "f-search")
+        entry.get_accessible().set_name(f"Password of {d['disk_model'] or d['path']}")
 
-    def fill_targets(self):
-        for c in self.targets.get_children():
-            c.destroy()
-        self.target = None
-        need = self.source["used"] + 2.6e9
-        group, first = None, None
-        for d in self.data["disks"]:
-            why = ("Stoa is running from this USB stick" if d["protected"] else
-                   "Stoa is on this drive now" if d["path"] == self.source["disk"] else
-                   f"Too small (needs {gb(need)})" if d["size"] < need else "")
-            name = f"{d['model'] or d['path']}  ·  {gb(d['size'])} {d['kind']}  ({d['path']})"
-            rb = Gtk.RadioButton.new_with_label_from_widget(group, name)
-            group = group or rb
-            card = ui.css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2), "f-card")
-            card.pack_start(rb, False, False, 0)
-            held = [f"{c['label'] or c['name']} ({c['fstype'] or 'unknown'}"
-                    + (f", {gb(c['used'])} of files" if c.get("used") else "") + ")"
-                    for c in d["contents"] if c["size"] > 2 ** 27]
-            detail = why or ("Will be erased: " + ", ".join(held) if held else "Empty")
-            card.pack_start(ui.css(Gtk.Label(label=detail, xalign=0, wrap=True), "f-muted"), False, False, 0)
-            if why:
-                rb.set_sensitive(False)
-            else:
-                rb.connect("toggled", lambda b, d=d: b.get_active() and setattr(self, "target", d))
-                if first is None:
-                    first = (rb, d)
-            self.targets.pack_start(card, False, False, 0)
-        # Nothing chosen until the person picks: a hidden radio holds the group's default.
-        if group:
-            dummy = Gtk.RadioButton.new_from_widget(group)
-            dummy.set_active(True)
-            dummy.set_no_show_all(True)
-            self.targets.pack_start(dummy, False, False, 0)
-        self.targets.show_all()
+        def unlock(*_):
+            if entry.get_text():
+                self.passwords[d["path"]] = entry.get_text()
+                self.source = {"root": d["path"]}     # that's probably the one
+                self.scan()
+        entry.connect("activate", unlock)
+        card = css(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8), "f-card")
+        card.pack_start(words(f"{d['disk_model'] or d['path']} has an encrypted part ({human(d['size'])}). If your Stoa is in there, unlock it first."
+                              ), False, False, 0)
+        line = Gtk.Box(spacing=8)
+        line.pack_start(entry, True, True, 0)
+        line.pack_start(button("Unlock", unlock), False, False, 0)
+        card.pack_start(line, False, False, 0)
+        if wrong:
+            card.pack_start(words("That password doesn't open it.", "f-muted"), False, False, 0)
+        return card
+
+    def pick(self, install):
+        self.source = install
+        self.targets.fill(self.data["disks"], install["used"], {install["disk"]: "Stoa is on this one now"})
+        self.encrypt.possible(install["can_encrypt"])
+        nd.use_keyboard(install["keyboard"])
+        if install["encrypted"]:
+            self.encrypt.tick()
 
     def confirm(self):
-        d = self.target
-        if not d:
-            m = Gtk.MessageDialog(transient_for=self.win, modal=True, buttons=Gtk.ButtonsType.OK,
-                                  text="Pick the drive to move Stoa to")
-            m.format_secondary_text("Choose one of the drives in the list.")
-            m.run()
-            m.destroy()
+        self.message.set_text("")
+        disk = self.targets and self.targets.chosen
+        if not disk:
+            self.message.set_text("Choose the drive to move Stoa to first." if self.source else "Unlock the drive with your Stoa first.")
             return
-        held = [c for c in d["contents"] if c["size"] > 2 ** 27]
-        dlg = Gtk.Dialog(title="Erase this drive?", transient_for=self.win, modal=True)
-        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        go = dlg.add_button("Erase it and move Stoa", Gtk.ResponseType.OK)
-        go.get_style_context().add_class("destructive-action")
-        go.set_sensitive(False)
-        area = dlg.get_content_area()
-        area.set_spacing(10)
-        area.set_border_width(18)
-        area.pack_start(ui.css(Gtk.Label(label=f"Everything on {d['model'] or d['path']} ({gb(d['size'])}) will be "
-                                         "erased", xalign=0, wrap=True), "f-h2"), False, False, 0)
-        if held:
-            area.pack_start(Gtk.Label(label="That includes: " + ", ".join(
-                f"{c['label'] or c['name']}" + (f" ({gb(c['used'])} of files)" if c.get("used") else "")
-                for c in held) + ".", xalign=0, wrap=True), False, False, 0)
-        area.pack_start(Gtk.Label(label=f"Stoa ({gb(self.source['used'])}) is then copied onto it. This takes about "
-                                  f"{max(10, int(self.source['used'] / 1e9 / 4))}-"
-                                  f"{max(20, int(self.source['used'] / 1e9 / 2.5))} minutes. "
-                                  "The drive Stoa is on now is not changed.", xalign=0, wrap=True), False, False, 0)
-        check = Gtk.CheckButton(label=f"I've copied off anything I need from {d['model'] or d['path']}")
-        check.connect("toggled", lambda b: go.set_sensitive(b.get_active()))
-        area.pack_start(check, False, False, 6)
-        dlg.show_all()
-        ok = dlg.run() == Gtk.ResponseType.OK
-        dlg.destroy()
-        if ok:
-            self.do_move()
+        password, wrong = self.encrypt.answer()
+        if wrong:
+            self.message.set_text(wrong)
+            return
+        gb = self.source["used"] / 1e9
+        if not nd.sure_to_erase(self, disk, f"Stoa ({human(self.source['used'])}) is then copied onto it, in about {max(10, int(gb / 4))} to "
+                                f"{max(20, int(gb / 2.5))} minutes. The drive that Stoa is on now isn't changed.", "Erase it and move Stoa"):
+            return
+        request = {"unlock": self.passwords.get(self.source["root"]), "password": password}
+        if password is None:
+            self.move(disk, request)
+            return
+        key = nd.new_recovery_key()
+        request["recovery"] = nd.as_typed(key)
+        self.page("Keep this recovery key", "If you forget the password, only this key opens the drive. Without both, your files are lost: "
+                  "nobody can get them back, not even Stoa.", button("I have it, move Stoa", lambda: self.move(disk, request), "f-primary"))
+        self.put(nd.RecoveryKey(self, key, nd.name_of(disk)))
 
-    def do_move(self):
-        self.clear()
-        self.title("Moving Stoa…", "Keep the PC switched on. You can't use the drives being copied until it's done.")
-        self.bar = Gtk.ProgressBar(show_text=True)
-        self.box.pack_start(self.bar, False, False, 12)
-        self.step = ui.css(Gtk.Label(label="Starting", xalign=0), "f-muted")
-        self.box.pack_start(self.step, False, False, 0)
-        self.box.show_all()
-        self.win.connect("delete-event", lambda *_: True)  # don't close mid-copy
+    def move(self, disk, request):
+        self.page("Moving Stoa…", "Keep the PC switched on, and leave both drives connected.", button("Stop…", self.stop))
+        self.copying = self.put(nd.HelperRun([HELPER, "move", self.source["root"], disk["path"]], request,
+                                             lambda said: self.ended(said, disk, request["password"] is not None)))
 
-        def work():
-            p = subprocess.Popen(["pkexec", HELPER, "move", self.source["root"], self.target["path"]],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
-            result = {}
-            for line in p.stdout:
-                try:
-                    msg = json.loads(line)
-                except ValueError:
-                    continue
-                result.update(msg)
-                GLib.idle_add(self.update, msg)
-            err = p.stderr.read()
-            p.wait()
-            if not result.get("done") and not result.get("error"):
-                result["error"] = (err.strip() or "The move stopped unexpectedly.")[-400:]
-            GLib.idle_add(self.finished, result)
-        threading.Thread(target=work, daemon=True).start()
+    def stop(self):
+        if nd.ask(self, "Stop moving Stoa?", "Your PC still starts from the drive that Stoa is on now. The new drive can't be used until you "
+                  "move Stoa onto it again.", "Stop", danger=True) and self.copying:
+            self.copying.stop()
+        return True
 
-    def update(self, msg):
-        if "progress" in msg:
-            self.bar.set_fraction(min(1.0, msg["progress"] / 100))
-            self.bar.set_text(f"{msg['progress']:.0f}%")
-        if msg.get("step"):
-            self.step.set_text(msg["step"])
-
-    def finished(self, r):
-        self.clear()
-        self.win.connect("delete-event", lambda *_: False)
-        if r.get("error"):
-            self.title("Stoa couldn't be moved",
-                       r["error"] + "\n\nYour PC still starts from the drive Stoa was on before - nothing there was "
-                       "changed. Stoa AI can help work out what went wrong.")
-        else:
-            model = r.get("target_model") or r.get("target")
-            self.title("Stoa is on its new drive",
-                       f"Stoa has been copied to {model}, with everything in it.")
-            for line in (
-                    "1.  Take out the USB stick and restart.",
-                    f"2.  The PC should now start from {model}. If it starts the old drive instead, open the "
-                    "start-up menu while it starts (usually F8, F11 or F12 - for many Intel boards, F7 or F8) and "
-                    f"pick {model} or \"stoa\", then set it first in the BIOS/UEFI boot order.",
-                    "3.  Check Task Manager > About this PC: under Storage, / should now be on the new drive.",
-                    "The old drive is untouched. Once you're happy, you can erase it and use it for storage."):
-                self.box.pack_start(Gtk.Label(label=line, xalign=0, wrap=True), False, False, 0)
-            rb = ui.css(Gtk.Button(label="Restart now", halign=Gtk.Align.END), "f-primary")
-            rb.connect("clicked", lambda *_: subprocess.Popen(["systemctl", "reboot"]))
-            self.box.pack_end(rb, False, False, 0)
-        self.box.show_all()
-
-
-def main():
-    App()
-    Gtk.main()
+    def ended(self, said, disk, encrypted):
+        self.copying = None
+        if self.asking:
+            self.asking.response(Gtk.ResponseType.CANCEL)
+        if said.get("error") or said.get("stopped"):
+            self.page("Stopped" if said.get("stopped") else "Stoa couldn't be moved", said.get("error") or "",
+                      button("Back", self.scan, "f-primary"))
+            self.put(words("Your PC still starts from the drive that Stoa was on. Nothing there was changed." + (
+                f" {nd.name_of(disk)} was erased, and what's on it now can't be used." if said.get("erasing") else "")))
+            return
+        self.page("Stoa is on its new drive", f"Everything was copied to {nd.name_of(disk)}.", button("Restart now", nd.restart, "f-primary"))
+        self.put(*map(words, nd.how_to_start(nd.name_of(disk), encrypted)))
+        self.put(words("The old drive is as it was. Once you're happy with the new one, you can erase it in the Drives window.", "f-muted"))
 
 
 if __name__ == "__main__":
-    main()
+    ui.apply_css()
+    GLib.set_prgname("stoa-move-system")
+    Window()
+    Gtk.main()

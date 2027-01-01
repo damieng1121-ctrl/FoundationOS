@@ -360,7 +360,9 @@ def check_backup():
     wrong = backup.trouble(conf, st) if conf.get("on", True) else None
     if wrong:
         last = time.strftime("%d %B %Y", time.localtime(st["last"])).lstrip("0") if st.get("last") else ""
-        return Issue("backup", "Your files aren't being backed up", wrong + (f" The last backup is from {last}." if last else ""),
+        files_fine = wrong.startswith("Your files are backed up")
+        return Issue("backup", "The whole PC isn't being backed up" if files_fine else "Your files aren't being backed up",
+                     wrong + (f" The last backup is from {last}." if last and not files_fine else ""),
                      "warning", "Open Backup", "Backup: " + json.dumps(st.get("error") or {}))
 
 

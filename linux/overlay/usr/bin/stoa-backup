@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Backup: a copy of your files on a NAS or another drive, made by itself, with older versions to go back to.
+"""Backup: a copy of your files, or of the whole PC, on a NAS or another drive, made by itself, with older versions to go
+back to. On the USB stick it puts a whole PC back onto an empty drive.
 
   stoa-backup             the window
   stoa-backup --now       make a backup now
@@ -8,6 +9,7 @@
 """
 import contextlib
 import datetime
+import json
 import os
 import shutil
 import subprocess
@@ -81,9 +83,8 @@ def make_one(by_timer):
     if by_timer and (not backup.due(conf, before) or backup.quiet()):
         return
     b = backup.Backup(conf)
-    address = conf["to"].get("address")
     try:
-        r = b.run()
+        r = b.run(whole=bool(conf.get("whole")) and (not by_timer or backup.whole_due(conf, before)))
     except backup.Stopped:
         sys.exit("Stopped.")
     except backup.Problem as e:
@@ -95,12 +96,17 @@ def make_one(by_timer):
             ago = f" The last backup was {when(st['last'])}." if st.get("last") else ""
             tell("Your files aren't being backed up", f"{e.text}{ago}\nClick to put it right.", "dialog-warning")
         sys.exit(e.text)
-    finally:
-        if conf["to"].get("address") != address:
-            backup.save(conf)
-    backup.note(told=None)
+    st = backup.state()
+    late = backup.trouble(conf, st)   # about the whole PC
+    if late and time.time() - st.get("told", 0) >= DAY:
+        backup.note(told=time.time())
+        tell("The whole PC isn't being backed up", f"{late}\nClick to put it right.", "dialog-warning")
+    elif not late:
+        backup.note(told=None)
     if not before.get("last") or not by_timer:
-        tell("Your files are backed up", f"{human(r['size'])} on {b.to.title()}." +
+        whole = conf.get("whole") and st.get("whole_last", 0) > before.get("whole_last", 0)
+        tell("The whole PC is backed up" if whole else "Your files are backed up",
+             f"{human(st['whole_size'] if whole else r['size'])} on {b.to.title()}." +
              ("" if before.get("last") else " Stoa keeps the copy up to date by itself from now on."))
     print(f"{human(r['size'])} in {r['files']} files, {human(r['sent'])} of it new")
 
@@ -119,6 +125,11 @@ def show_status():
     print(f"Last backup: {when(st['last'])}, {human(st.get('size', 0))}." if st.get("last") else "There's no backup yet.")
     if st.get("error"):
         print(f"The last try didn't work: {st['error']['text']}")
+    if conf.get("whole"):
+        print(f"Last backup of the whole PC: {when(st['whole_last'])}, {human(st.get('whole_size', 0))}." if st.get("whole_last")
+              else "There's no backup of the whole PC yet.")
+        if st.get("whole_error"):
+            print(f"The last try of that didn't work: {st['whole_error']['text']}")
 
 
 # ---------------------------------------------------------------- the window
@@ -128,6 +139,7 @@ def window():
     gi.require_version("Gdk", "3.0")
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gdk, GLib, Gtk, Pango
+    import newdrive_ui as nd
     import stoa_ui as ui
 
     css = ui.css
@@ -136,8 +148,8 @@ def window():
     def label(text, *classes, **options):
         return css(Gtk.Label(label=text, xalign=0, **options), *classes)
 
-    def text(words, *classes):
-        return label(words, *classes, wrap=True, max_width_chars=70)
+    def text(words, *classes, **options):
+        return label(words, *classes, wrap=True, max_width_chars=70, **options)
 
     def button(words, clicked, style="f-ghost"):
         b = css(Gtk.Button(label=words, valign=Gtk.Align.CENTER), style)
@@ -281,28 +293,31 @@ def window():
             threading.Thread(target=go, daemon=True).start()
 
         def ask(self, title, words, yes, danger=False):
-            d = Gtk.MessageDialog(transient_for=self, modal=True, text=title, secondary_text=words,
-                                  message_type=Gtk.MessageType.QUESTION)
-            css(d.add_button("Cancel", Gtk.ResponseType.CANCEL), "f-ghost")
-            css(d.add_button(yes, Gtk.ResponseType.OK), "f-danger" if danger else "f-primary")
-            self.asking = d
-            answer = d.run()
-            self.asking = None
-            d.destroy()
-            return answer == Gtk.ResponseType.OK
+            return nd.ask(self, title, words, yes, danger)
 
         # ---------------------------------------------------- choosing where to
 
         def start(self):
-            self.looking = False   # only getting files back?
-            self.page("Backup", "A copy of your files on another drive, kept up to date by itself. If this PC's drive fails, or a "
-                                "file is deleted or changed by mistake, you can get it back, also as it was last week.")
+            self.looking = False   # or only getting something back: "files" or "pc"
+            if ui.is_live():
+                self.page("Backup", "You're running Stoa from the USB stick. From here you can get things back out of a backup that "
+                                    "Stoa made.")
+                self.put(choice("computer", "Put a whole PC back", "Stoa with its apps, settings and everyone's files, onto a new or "
+                                "empty drive.", lambda: self.look("pc")),
+                         choice("user-home", "Get files out of a backup", "Open an earlier backup and copy files out of it.",
+                                lambda: self.look("files")))
+                self.put(text("Is the backup on a NAS? Then connect this PC to your network first, with the network icon on the "
+                              "taskbar.", "f-muted"))
+                return
+            self.page("Backup", "A copy on another drive, kept up to date by itself. If this PC's drive fails, or a file is deleted or "
+                                "changed by mistake, you can get it back, also as it was last week.")
             self.put(choice("network-server", "To a NAS", "A Synology or another network drive in your home.", self.nas),
                      choice("drive-harddisk-usb", "To another drive", "A USB drive, or another drive in this PC.", self.other_drive))
-            self.put(row(button("Get files back from an earlier backup…", self.look)))
+            self.put(row(button("Get files back from an earlier backup…", lambda: self.look("files"))),
+                     row(button("Put a whole PC back onto a new drive…", lambda: self.whole_help(self.start))))
 
-        def look(self):
-            self.looking = True
+        def look(self, kind=None):
+            self.looking = kind or self.looking
             self.page("Where is the backup?", back=self.start)
             self.put(choice("network-server", "On a NAS", "A Synology or another network drive in your home.", self.nas),
                      choice("drive-harddisk-usb", "On another drive", "A USB drive, or another drive in this PC.",
@@ -355,8 +370,9 @@ def window():
 
         def sign_in(self, nas, conf=None):
             """conf: only the password of the backup that's set up changed."""
-            self.page(f"Sign in to {nas['name']}", "With the user name and password that you use for the NAS itself. They're kept "
-                      "on this PC, where only you can read them.", back=self.main if conf else self.nas)
+            kept = "They're forgotten when you restart." if ui.is_live() else "They're kept on this PC, where only you can read them."
+            self.page(f"Sign in to {nas['name']}", "With the user name and password that you use for the NAS itself. " + kept,
+                      back=self.main if conf else self.nas)
             grid = Gtk.Grid(column_spacing=12, row_spacing=10)
             user = css(Gtk.Entry(hexpand=True, text=nas.get("user", "")), "f-search")
             password = css(Gtk.Entry(hexpand=True, visibility=False, input_purpose=Gtk.InputPurpose.PASSWORD), "f-search")
@@ -489,17 +505,27 @@ def window():
 
         def which(self, to, there, back):
             """There are backups already: go on with one, or start another."""
-            self.page("Which backup?" if self.looking else "There's a backup here already", "" if self.looking else
-                      "Is it from this PC, from before Stoa was installed again? Then go on with it: its older versions stay, and "
-                      "only what's new is sent.", back=back)
+            whole = self.looking == "pc"
+            if whole:
+                there = [b for b in there if b.get("whole")]
+                if not there:
+                    self.page("No backup of a whole PC", f"What's in {to.where()} are backups of files only. Install Stoa first, and then "
+                              "put the files back with Backup.", back=back)
+                    self.bottom(button("Get files out of a backup", lambda: self.look("files")))
+                    return
+            self.page("Which PC?" if whole else "Which backup?" if self.looking else "There's a backup here already",
+                      "" if self.looking else "Is it from this PC, from before Stoa was installed again? Then go on with it: its older "
+                      "versions stay, and only what's new is sent.", back=back)
             group, radios = None, []
             for b in there:
                 made = b.get("created", "")[:10]
                 with contextlib.suppress(ValueError):
                     d = datetime.date.fromisoformat(made)
                     made = f"{d.day} {d.strftime('%B %Y')}"
+                words = f"{b['whole'].get('host') or b['name']}, last backed up {when(b['whole']['time'])}, {human(b['whole']['size'])}" \
+                    if whole else f"{b['name']}, started on {made}"
                 group = Gtk.RadioButton.new_with_label_from_widget(
-                    group, f"{b['name']}, started on {made}" + (" (locked with a password)" if b.get("locked") else ""))
+                    group, words + (" (locked with a password)" if b.get("locked") else ""))
                 radios.append((group, b))
             if not self.looking:
                 group = Gtk.RadioButton.new_with_label_from_widget(group, "Start a new one")
@@ -525,7 +551,8 @@ def window():
                 def unlocked(key):
                     conf = {"to": to.conf, "name": b["name"], "key": key, "home": b.get("home"), "locked": b.get("locked")}
                     if self.looking:
-                        self.versions(conf, back=back if only else lambda: self.which(to, there, back))
+                        then = back if only else lambda: self.which(to, there, back)
+                        (self.whole_versions(conf, b["whole"], then) if whole else self.versions(conf, back=then))
                     else:
                         self.what(to, conf, back=lambda: self.which(to, there, back))
                 self.work(lambda: backup.unlock(to, b, password.get_text()), unlocked, "Opening it…", using=(go, password))
@@ -609,14 +636,21 @@ def window():
             self.put(css(row(rows), "f-card"))
             rows.get_parent().set_child_packing(rows, True, True, 0, Gtk.PackType.START)
 
+            whole = Gtk.CheckButton(label="The whole PC as well", active=old.get("whole", False))
+            size["whole"] = label("…", "f-muted")
+            hint = text("Stoa itself, its apps and settings, and the files of everyone who uses this PC. If its drive fails, the Stoa USB "
+                        "stick puts all of it back onto a new one. Other drives and Windows aren't part of it.", "f-muted", margin_start=26)
+            self.put(css(column(row(whole, last=size["whole"]), hint), "f-card"))
+
             every = Gtk.ComboBoxText()
             for k, words in EVERY:
                 every.append(k, words)
             every.set_active_id(old.get("every", "day"))
             every.get_accessible().set_name("How often")
             self.put(css(column(row(label("How often"), last=every), text(
-                "By itself while the PC is on, but never during a game. Older versions stay: every day for a month, then every "
-                "month for two years.", "f-muted")), "f-card"))
+                "By itself while the PC is on, but never during a game. Older versions of your files stay: every day for a month, then "
+                "every month for two years. The whole PC is backed up once a day at most, and its versions stay for six months.",
+                "f-muted")), "f-card"))
             lock = Gtk.CheckButton(label="Lock the backup with a password")
             one, two = (css(Gtk.Entry(visibility=False, placeholder_text=t, no_show_all=True), "f-search")
                         for t in ("Password", "The same again"))
@@ -624,17 +658,21 @@ def window():
                 w.get_accessible().set_name(n)
             if not conf:
                 hint = text("Without it, whoever can open that folder can open your backup. With it nobody can, not even you, if "
-                            "the password is forgotten.", "f-muted")
-                hint.set_margin_start(26)
+                            "the password is forgotten.", "f-muted", margin_start=26)
                 self.put(css(column(lock, hint, row(one, two)), "f-card"))
                 lock.connect("toggled", lambda *_: [w.set_visible(lock.get_active()) for w in (one, two)] and None)
 
-            def go(*_):
+            def go(*_, asked=False):
                 choices = {"programs": programs.get_active(), "games": games.get_active(), "also": also,
-                           "every": every.get_active_id(), "on": True}
+                           "every": every.get_active_id(), "on": True, "whole": whole.get_active()}
+                if whole.get_active() != backup.whole_allowed() and not asked:
+                    # The administrator's password, this once. (Without the tick, it's taken back.)
+                    self.work(lambda: self.allow_whole(whole.get_active()), lambda _ok: go(asked=True), "Waiting for the password…",
+                              using=(done,))
+                    return
                 if conf:
                     self.set_up(dict(old, **choices), start=not changing or any(
-                        old.get(k, d) != choices[k] for k, d in (("programs", True), ("games", False), ("also", []))))
+                        old.get(k, d) != choices[k] for k, d in (("programs", True), ("games", False), ("also", []), ("whole", False))))
                     return
                 if lock.get_active() and (len(one.get_text()) < 8 or one.get_text() != two.get_text()):
                     self.say("Type the same password twice." if len(one.get_text()) >= 8 else
@@ -650,13 +688,22 @@ def window():
             self.bottom(done)
             show_extra()
 
+        @staticmethod
+        def allow_whole(yes):
+            r = subprocess.run(["pkexec", backup.WHOLE_HELPER, "on" if yes else "off"], capture_output=True, text=True)
+            if r.returncode and yes:
+                raise backup.Problem("allow", "Stoa needs the administrator's password to back up the whole PC." if r.returncode in (126, 127)
+                                     else r.stderr.strip()[-300:])
+            return True
+
         def set_up(self, conf, start=True):
             if conf.get("name") != backup.load().get("name") or conf["to"] != backup.load().get("to"):
                 backup.note(error=None, failing=None, told=None, stopped=None)
                 backup.hide()   # they were opened with the old password
                 if conf.get("name") != backup.load().get("name"):
                     backup.note(last=None, size=None, files=None, sent=None, took=None, away=None, unread=None, unfinished=True,
-                                looked_after=None, repaired=None)
+                                looked_after=None, repaired=None, whole_last=None, whole_size=None)
+            backup.note(whole_error=None, whole_failing=None)
             backup.save(conf)
             subprocess.run(["systemctl", "--user", "enable", "--now", "stoa-backup.timer"], capture_output=True)
             if start:
@@ -677,7 +724,7 @@ def window():
             card = self.put(css(Gtk.Box(orientation=V, spacing=10), "f-card"))
             icon, head, small = picture("deja-dup", 48), label("", "f-h2", wrap=True), text("", "f-muted")
             card.pack_start(row(icon, column(head, small, spacing=4), spacing=14), False, False, 0)
-            bar = Gtk.ProgressBar(no_show_all=True)
+            bar = css(Gtk.ProgressBar(no_show_all=True), "f-bar")
             card.pack_start(bar, False, False, 0)
             buttons = Gtk.Box(spacing=8)
             card.pack_start(buttons, False, False, 0)
@@ -688,12 +735,32 @@ def window():
                 what.append("Windows programs")
             if conf.get("games"):
                 what.append("Steam games")
-            what += conf.get("also", [])
+            what += conf.get("also", []) + (["the whole PC"] if conf.get("whole") else [])
             words = ", ".join(what[:-1]) + (" and " if len(what) > 1 else "") + what[-1]
             line = Gtk.Box(spacing=10)
             line.pack_start(text(f"{dict(EVERY)[conf.get('every', 'day')]}: {words}."), True, True, 0)
             line.pack_start(button("Change…", lambda: self.what(to, conf, back=self.main)), False, False, 0)
             self.put(css(line, "f-card"))
+            about = text("", "f-muted")
+            allow = button("Allow it", lambda: self.work(lambda: self.allow_whole(True), lambda _ok: self.again()), "f-primary")
+            allow.set_no_show_all(True)
+            if conf.get("whole"):
+                left = column(label("The whole PC", "f-h2"), about, spacing=3)
+                card2 = css(Gtk.Box(spacing=10), "f-card")
+                card2.pack_start(left, True, True, 0)
+                card2.pack_end(button("Putting it back…", lambda: self.whole_help(self.main)), False, False, 0)
+                card2.pack_end(allow, False, False, 0)
+                self.put(card2)
+
+            def whole_state(p, st):
+                """How the backup of the whole PC is doing, and whether that needs the person."""
+                e, last = st.get("whole_error"), st.get("whole_last")
+                last = f"{when(last)[0].upper()}{when(last)[1:]}, {human(st.get('whole_size', 0))}." if last else ""
+                if p and p["what"] == "whole":
+                    return "It's being backed up now.", False
+                if e:
+                    return f"{e['text']}" + (f" The last one: {last[0].lower()}{last[1:]}" if last else ""), True
+                return last or "It follows after your files.", False
             self.bottom(button("Turn backup off…", self.turn_off))
             card.show_all()
             shown = [None]
@@ -703,13 +770,13 @@ def window():
                 p, st = backup.progress(), backup.state()
                 name = to.title()
                 if p:
-                    far = p.get("percent") if p["what"] in ("copying", "restoring") else None
+                    far = p.get("percent") if p["what"] in ("copying", "restoring", "whole") else None
                     small_ = {"connecting": f"Connecting to {name}…", "resuming": "Picking up where the last one stopped…",
                               "repairing": "Repairing what a cut-off backup left behind…", "tidying": "Tidying up old versions…",
                               "checking": "Checking that everything can still be read. This happens once a week…",
-                              "copying": "Seeing what's new…"}.get(p["what"], "")
+                              "copying": "Seeing what's new…", "whole": "Now the whole PC. Seeing what's new…"}.get(p["what"], "")
                     if far:
-                        small_ = f"{human(p['done'])} of {human(p['total'])}"
+                        small_ = ("The whole PC: " if p["what"] == "whole" else "") + f"{human(p['done'])} of {human(p['total'])}"
                         if p.get("left") and p["left"] < 48 * 3600:
                             small_ += f" · {how_long(p['left'])} left"
                     return "busy", "Backing up…", small_, [("Stop", self.stop, "f-ghost")], far
@@ -738,6 +805,10 @@ def window():
                 if serial != self.serial:
                     return False
                 kind, title, small_, offers, far = state()
+                words_, wrong = whole_state(backup.progress(), backup.state())
+                about.set_text(words_)
+                (about.get_style_context().add_class if wrong else about.get_style_context().remove_class)("d-warn")
+                allow.set_visible(wrong and backup.state()["whole_error"]["code"] == "allow" and kind != "busy")
                 head.set_text(title)
                 small.set_text(small_)
                 small.set_visible(bool(small_))
@@ -786,6 +857,8 @@ def window():
                 backup.stop()
                 backup.hide()
                 subprocess.run(["systemctl", "--user", "disable", "--now", "stoa-backup.timer"], capture_output=True)
+                if conf.get("whole"):
+                    subprocess.run(["pkexec", backup.WHOLE_HELPER, "off"], capture_output=True)
                 for f in (backup.CONFIG, backup.STATE):
                     with contextlib.suppress(OSError):
                         os.remove(f)
@@ -826,10 +899,10 @@ def window():
                         card = self.put(css(column(label(day[0].upper() + day[1:], "f-h2"), spacing=8), "f-card"))
                     inside = button("Look inside", lambda: None)
                     inside.connect("clicked", self.look_inside, b, v)
-                    card.pack_start(row(label(clock), last=row(
-                        inside, button("Put everything back…", lambda v=v: self.put_back(b, v)))), False, False, 0)
+                    card.pack_start(row(label(clock), last=row(inside, *([] if ui.is_live() else [
+                        button("Put everything back…", lambda v=v: self.put_back(b, v))]))), False, False, 0)
                     card.show_all()
-                if self.looking and not backup.load().get("to"):
+                if self.looking and not backup.load().get("to") and not ui.is_live():
                     self.foot.pack_start(row(text("Back up this PC here from now on?", "f-muted"), last=button(
                         "Yes, set it up", lambda: self.what(b.to, conf, back=lambda: self.versions(conf, back)))), False, False, 0)
                     self.foot.show_all()
@@ -935,8 +1008,135 @@ def window():
             self.restoring = True
             self.work(do, done, failed=failed)
 
+        # ---------------------------------------------------- putting a whole PC back
+
+        def whole_help(self, back):
+            """On an installed Stoa: how that goes, from the USB stick."""
+            self.page("Put a whole PC back", "For when this PC's drive has failed, or for a new and bigger one. Stoa can't replace itself "
+                      "while it's running, so this is done from the Stoa USB stick:", back=back)
+            for words in ("1.  Put the new drive in the PC. Everything on it is erased.",
+                          "2.  Start the PC from your Stoa USB stick. Choose the stick in the PC's start-up menu (usually F8, F11 or F12).",
+                          "3.  On the stick's desktop, connect to your network if the backup is on a NAS. Then open the Stoa menu, choose "
+                          "Backup, and “Put a whole PC back”.",
+                          "4.  Choose the day and the new drive. Stoa puts everything back and makes the drive start by itself."):
+                self.put(text(words))
+            self.put(text("An older stick works too: open Updates on it first, and install the newest Stoa there. It's wise to try the "
+                          "stick before you need it.", "f-muted"))
+            self.bottom(button("Move Stoa to another drive…", lambda: ui.spawn("stoa-move-system")))
+
+        def whole_versions(self, conf, about, back):
+            b = backup.Backup(conf)
+            pc = about.get("host") or conf["name"]
+            self.page(f"Put {pc} back", "As it was when?", back=back)
+            wait = self.put(row(Gtk.Spinner(active=True), label(f"Asking {b.to.title()}…", "f-muted")))
+
+            def show(found):
+                wait.destroy()
+                if not found:
+                    self.put(text("There's no finished backup of the whole PC here.", "d-warn"))
+                    return
+                group, radios = None, []
+                for v in found[:60]:
+                    words = when(v["time"])
+                    group = Gtk.RadioButton.new_with_label_from_widget(group, words[0].upper() + words[1:])
+                    radios.append((group, v))
+                self.put(css(row(column(*(r for r, _v in radios), spacing=8)), "f-card"))
+                self.put(text(" · ".join(filter(None, (about.get("model"), f"Stoa {about['stoa']}" if about.get("stoa") else "",
+                                                       f"{human(about['size'])} of files"))), "f-muted"))
+                self.bottom(button("Continue", lambda: self.whole_target(
+                    b, next(v for r, v in radios if r.get_active()), about, lambda: self.whole_versions(conf, about, back)), "f-primary"))
+
+            def get():
+                b.to.open()
+                return b.versions(whole=True)
+
+            def failed(e):
+                wait.destroy()
+                self.put(text(e.text, "d-warn"))
+            self.work(get, show, failed=failed)
+
+        def whole_target(self, b, v, about, back):
+            """Which drive, and encrypt it?"""
+            self.page("Onto which drive?", "Everything on the drive that you choose is erased.", back=back)
+            wait = self.put(row(Gtk.Spinner(active=True), label("Looking at the drives in this PC…", "f-muted")))
+            drive, encrypt = nd.DriveChooser(), nd.EncryptChoice(about.get("can_encrypt", True))
+            if about.get("encrypted") and about.get("can_encrypt", True):
+                encrypt.tick()
+            uuid = b.conf["to"].get("uuid")   # the backup itself may be on one of them
+            own = {d["path"]: "The backup is on this one" for d in drives.drives() if any(x["uuid"] == uuid for x in d["volumes"]) and uuid}
+
+            def get():
+                r = subprocess.run(["pkexec", backup.WHOLE_HELPER, "disks"], capture_output=True, text=True)
+                nd.use_keyboard(about.get("keyboard") or {})
+                if r.returncode:
+                    raise backup.Problem("other", r.stderr.strip()[-300:] or "Stoa couldn't look at the drives.")
+                return json.loads(r.stdout)["disks"]
+
+            def show(found):
+                wait.destroy()
+                drive.fill(found, about["size"], own)
+                self.put(drive, css(encrypt, "f-card"))
+
+            def go():
+                if not drive.chosen:
+                    self.say("Choose a drive first.", error=True)
+                    return
+                password, wrong = encrypt.answer()
+                if wrong:
+                    self.say(wrong, error=True)
+                    return
+                disk = drive.chosen
+                self.say("")
+                if not nd.sure_to_erase(self, disk, f"{about.get('host') or 'The PC'}, as it was {when(v['time'])}, is then put onto it "
+                                        f"({human(about['size'])}).", "Erase it and put the PC back"):
+                    return
+                request = dict({k: b.conf[k] for k in ("to", "name", "key")}, version=v["id"], size=about["size"], disk=disk["path"],
+                               password=password)
+                if password is None:
+                    self.putting_pc_back(request, about, disk)
+                    return
+                key = nd.new_recovery_key()
+                request["recovery"] = nd.as_typed(key)
+                self.page("Keep this recovery key", "If you forget the password, only this key opens the drive. Without both, your files "
+                          "are lost: nobody can get them back, not even Stoa.", back=lambda: self.whole_target(b, v, about, back))
+                self.put(nd.RecoveryKey(self, key, about.get("host") or nd.name_of(disk)))
+                self.bottom(button("I have it, put the PC back", lambda: self.putting_pc_back(request, about, disk), "f-primary"))
+            self.bottom(button("Look again", lambda: self.whole_target(b, v, about, back)), button("Put the PC back…", go, "f-primary"))
+            self.work(get, show)
+
+        def putting_pc_back(self, request, about, disk):
+            model, encrypted = nd.name_of(disk), request["password"] is not None
+            self.page(f"Putting {about.get('host') or 'the PC'} back…", "Keep the PC switched on, and leave the USB stick and the drives "
+                      "connected.")
+
+            def ended(said):
+                self.restoring = None
+                if self.asking:
+                    self.asking.response(Gtk.ResponseType.CANCEL)
+                if said.get("error") or said.get("stopped"):
+                    self.page("Stopped" if said.get("stopped") else "That didn't work", said.get("error") or "")
+                    self.put(text((f"{model} was erased, and what's on it now can't be used." if said.get("erasing") else
+                                   f"Nothing on {model} was changed.") + " The backup itself is as it was: you can put it back "
+                                  "again, onto this drive or another one."))
+                    self.bottom(button("Start again", self.start, "f-primary"))
+                    return
+                self.page("The PC is back", f"Everything from the backup is on {model}, and the PC can start from it.")
+                self.put(*map(text, nd.how_to_start(model, encrypted)))
+                if said.get("missing"):
+                    self.put(text(f"{len(said['missing'])} files couldn't be put back, such as " + ", ".join(said["missing"][:3]), "d-warn"))
+                if request["to"]["kind"] == "smb":
+                    self.put(text("Backup goes on by itself from there, in the same place.", "f-muted"))
+                self.bottom(button("Restart now", nd.restart, "f-primary"))
+            self.restoring = self.put(nd.HelperRun([backup.WHOLE_HELPER, "put-back"], request, ended))
+            self.bottom(button("Stop…", self.closing))
+
         def closing(self, *_):
             """Closing the window would stop what it's putting back."""
+            if self.restoring and self.restoring is not True:   # a whole PC
+                if self.ask("Stop putting the PC back?", "The drive can't be used then, until you put the PC back onto it again.", "Stop",
+                            danger=True) and self.restoring:
+                    self.restoring.stop()
+                return True
             if self.restoring:
                 if self.ask("Stop putting your files back?", "The files that are back already stay.", "Stop", danger=True):
                     backup.stop_here()

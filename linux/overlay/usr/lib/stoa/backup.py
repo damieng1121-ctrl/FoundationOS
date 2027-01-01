@@ -6,7 +6,11 @@ administrator password is needed. Any other drive is just a folder.
 
 On the NAS or drive:   Stoa Backup/NAME/backup              restic's files
                        Stoa Backup/NAME/stoa-backup.json    whose it is, and its key unless it's locked with a password
+                       Stoa Backup/NAME/whole-pc.json       about the last backup of the whole PC, if it has those
                        Stoa Backup/NAME/READ ME.txt         how to get the files back without Stoa
+
+There are two kinds of backup in there, which share what's the same: a person's files, and the whole PC (tagged
+whole-pc). The second one reads everybody's files, so the root helper whole-pc makes it and puts it back.
 
 stoa-backup is the window in front of this; its timer calls run() when a backup is due.
 """
@@ -47,9 +51,12 @@ FOLDER = "Stoa Backup"
 DAY = 86400
 EVERY = {"hour": 3600, "day": DAY, "week": 7 * DAY}
 KEEP = ["--keep-hourly", "24", "--keep-daily", "30", "--keep-weekly", "12", "--keep-monthly", "24", "--keep-yearly", "10"]
-STEAM = [os.path.join(HOME, d) for d in (".var/app/com.valvesoftware.Steam/.local/share/Steam",
-                                         ".var/app/com.valvesoftware.Steam/data/Steam", ".local/share/Steam",
-                                         ".steam/debian-installation", "snap/steam/common/.local/share/Steam")]
+WHOLE = "whole-pc"                                 # the tag of backups of the whole PC
+WHOLE_HELPER = "/usr/lib/stoa/whole-pc"
+WHOLE_ALLOWED = "/etc/stoa/whole-pc.json"          # who may have it made (the administrator password was given once)
+KEEP_WHOLE = ["--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "6"]
+STEAM = (".var/app/com.valvesoftware.Steam/.local/share/Steam", ".var/app/com.valvesoftware.Steam/data/Steam",
+         ".local/share/Steam", ".steam/debian-installation", "snap/steam/common/.local/share/Steam")
 READ_ME = """This folder is a backup made by Stoa. Please don't rename, move or delete anything in it.
 
 To get files back, open Backup on a PC with Stoa and choose "Get files back".
@@ -152,6 +159,7 @@ def _alone():
 # ---------------------------------------------------------------- programs
 
 _child = None
+_as_root = False   # is it a helper that runs as root?
 _stopped = False
 
 
@@ -159,16 +167,21 @@ def _on_stop(*_):
     global _stopped
     _stopped = True
     if _child and _child.poll() is None:
-        _child.send_signal(signal.SIGINT)   # restic then leaves the backup tidy
+        if _as_root:
+            with contextlib.suppress(OSError):
+                _child.stdin.close()   # a helper can't get a signal from here. It stops when nobody listens any more
+        else:
+            _child.send_signal(signal.SIGINT)   # restic then leaves the backup tidy
 
 
-def _call(cmd, env, line=None, data=None, timeout=None):
+def _call(cmd, env, line=None, data=None, timeout=None, as_root=False):
     """Run a program: (exit code, output, errors). line gets every line of output instead, as it comes."""
-    global _child
+    global _child, _as_root
     if _stopped:
         raise Stopped
     try:
-        p = _child = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+        _as_root = as_root
+        p = _child = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE if data is not None or as_root else subprocess.DEVNULL,
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except FileNotFoundError:
         raise Problem("missing", f"A part of Backup is missing ({cmd[0]}). Install the latest Stoa update, then try "
@@ -181,6 +194,9 @@ def _call(cmd, env, line=None, data=None, timeout=None):
             p.communicate()
             raise Problem("away", "It took too long to answer.") from None
     else:
+        if data is not None:
+            p.stdin.write(data)
+            p.stdin.flush()   # and it stays open: see _on_stop
         errors = []
         reader = threading.Thread(target=lambda: errors.append(p.stderr.read()), daemon=True)
         reader.start()
@@ -191,6 +207,9 @@ def _call(cmd, env, line=None, data=None, timeout=None):
         err = errors[0]
     rc = p.wait()
     _child = None
+    if p.stdin:
+        with contextlib.suppress(OSError):
+            p.stdin.close()
     if _stopped:
         raise Stopped
     return rc, out.decode(errors="replace"), err.decode(errors="replace")
@@ -564,10 +583,10 @@ def _exact(path):
     return re.sub(r"([\\*?\[])", r"\\\1", path).replace("$", "$$")
 
 
-def steam_libraries():
+def steam_libraries(home=HOME):
     """Steam's own folder and the libraries on other drives."""
     found = []
-    for root in STEAM:
+    for root in (os.path.join(home, d) for d in STEAM):
         if not os.path.isdir(os.path.join(root, "steamapps")):
             continue
         found.append(root)
@@ -617,23 +636,33 @@ def _all_but(folder, keep):
     return out or [_exact(folder) + "/*"]
 
 
+def _browser_caches(home):
+    return [f"{home}/{b}{level}/{c}" for b in BROWSERS for level in ("", "/*") for c in BROWSER_CACHES]
+
+
+def _library_junk(lib, games):
+    """What's left out of a Steam library: what Steam makes again, and the games themselves, but never their saves."""
+    at_lib = _exact(lib) + "/steamapps"
+    out = [f"{at_lib}/{j}" for j in LIBRARY_JUNK]
+    if not games:
+        common = os.path.join(lib, "steamapps", "common")
+        # Without its note of what's installed, Steam offers to install a game instead of not finding it.
+        out += [f"{at_lib}/appmanifest_*.acf", _exact(common) + "/*/*"]
+        for game in sorted(glob.glob(glob.escape(common) + "/*/")):
+            saves = _saves_in(game.rstrip("/"))
+            if saves:
+                out += _all_but(game.rstrip("/"), saves)
+    return out
+
+
 def left_out(conf):
     """Patterns for restic of everything that isn't backed up."""
     home = _exact(HOME)
-    out = [f"{home}/{p}" for p in NOT_NEEDED]
-    out += [f"{home}/{b}{level}/{c}" for b in BROWSERS for level in ("", "/*") for c in BROWSER_CACHES]
-    libraries = steam_libraries()
-    for lib in libraries:
-        at_lib = _exact(lib)
-        out += [f"{at_lib}/{j}" for j in STEAM_JUNK if lib in [os.path.realpath(r) for r in STEAM]]
-        out += [f"{at_lib}/steamapps/{j}" for j in LIBRARY_JUNK]
-        if not conf.get("games"):
-            common = os.path.join(lib, "steamapps", "common")
-            out.append(_exact(common) + "/*/*")
-            for game in sorted(glob.glob(glob.escape(common) + "/*/")):
-                saves = _saves_in(game.rstrip("/"))
-                if saves:
-                    out += _all_but(game.rstrip("/"), saves)
+    out = [f"{home}/{p}" for p in NOT_NEEDED] + _browser_caches(home)
+    for lib in steam_libraries():
+        if lib in [os.path.realpath(os.path.join(HOME, r)) for r in STEAM]:
+            out += [f"{_exact(lib)}/{j}" for j in STEAM_JUNK]
+        out += _library_junk(lib, conf.get("games"))
     if not conf.get("programs", True):
         for c in glob.glob(os.path.join(glob.escape(_DATA), "stoa/bottles/*/drive_c")):
             out += _all_but(c, ["users"])
@@ -641,6 +670,66 @@ def left_out(conf):
     if conf.get("to", {}).get("kind") == "drive":
         out.append("/**/" + FOLDER)   # never a backup of the backup
     return out
+
+
+# The same for the whole PC. There, a folder stays as an empty one.
+SYSTEM_NOT_NEEDED = ["/tmp/*", "/var/tmp/*", "/lost+found", "/boot/lost+found", "/home/lost+found", "/var/crash/*",
+                     "/var/cache/apt/*.bin", "/var/cache/apt/archives/*.deb", "/var/cache/apt/archives/partial/*",
+                     "/var/lib/apt/lists/*_*", "/var/lib/apt/lists/partial/*", "/var/lib/systemd/coredump/*", "/var/log/journal/*/*",
+                     "/var/cache/stoa-backup/*", "/var/lib/clamav/*.c[lv]d"]
+HOMES_NOT_NEEDED = [".cache/*", ".thumbnails/*", ".local/share/Trash/*", ".local/share/gvfs-metadata/*", ".var/app/*/cache/*",
+                    "snap/*/common/.cache/*", ".nv/*", ".local/share/baloo/*", ".local/share/stoa/backup/state.json"]
+
+
+def left_out_whole(conf, homes, swap=()):
+    """Patterns for restic of what isn't in a backup of the whole PC."""
+    out = [*SYSTEM_NOT_NEEDED, *map(_exact, swap)]
+    for home in homes:
+        out += [f"{_exact(home)}/{p}" for p in HOMES_NOT_NEEDED] + _browser_caches(_exact(home))
+        for lib in steam_libraries(home):
+            out += _library_junk(lib, conf.get("games"))
+    return out
+
+
+def swap_files():
+    """[(path, size)] of the files that Linux uses as extra memory, also if it doesn't right now"""
+    found = {}
+    with open("/proc/swaps") as f:
+        for r in (ln.split() for ln in f.read().splitlines()[1:]):
+            if r[1] == "file":
+                found[r[0].replace("\\040", " ")] = int(r[2]) * 1024 + 4096
+    with contextlib.suppress(OSError):
+        with open("/etc/fstab") as f:
+            for r in map(str.split, f):
+                if len(r) > 2 and r[2] == "swap" and r[0].startswith("/") and os.path.isfile(r[0]):
+                    found.setdefault(r[0], os.path.getsize(r[0]))
+    return sorted(found.items())
+
+
+def whole_allowed():
+    """May this person's backups hold the whole PC? See whole-pc on."""
+    return os.getuid() in _read(WHOLE_ALLOWED).get("uids", [])
+
+
+def whole_size(conf):
+    """About how much the whole PC is: what's in use on Stoa's own drives, without what's left out."""
+    used, seen = 0, set()
+    for p in ("/", "/boot", "/home", "/var", "/usr", "/opt", "/srv"):
+        with contextlib.suppress(OSError):
+            dev = os.stat(p).st_dev
+            if dev not in seen:
+                seen.add(dev)
+                st = os.statvfs(p)
+                used += (st.f_blocks - st.f_bfree) * st.f_frsize
+    junk = [os.path.join(HOME, ".cache"), os.path.join(HOME, ".local/share/Trash"), "/var/lib/apt/lists", "/var/cache/apt",
+            "/var/log/journal", "/var/lib/clamav"]
+    if not conf.get("games"):
+        junk += [os.path.join(lib, "steamapps", "common") for lib in steam_libraries()]
+    for p in junk:
+        with contextlib.suppress(OSError):
+            if os.stat(p).st_dev in seen:
+                used -= size_of(p)
+    return max(0, used - sum(size for _p, size in swap_files()))
 
 
 def folders(conf):
@@ -716,7 +805,7 @@ def sizes(conf, stop=lambda: False):
     programs = size_of(bottles, everything, stop) if os.path.isdir(bottles) else 0
     out = {"files": size_of(HOME, everything, stop) - programs, "programs": programs,
            "games": sum(size_of(os.path.join(lib, "steamapps", "common"), stop=stop) for lib in libraries
-                        if os.path.commonpath([lib, HOME]) == HOME)}
+                        if os.path.commonpath([lib, HOME]) == HOME), "whole": whole_size(conf)}
     for p in conf.get("also", []):
         out[p] = size_of(p, everything, stop)
     return out
@@ -752,11 +841,12 @@ def name_here():
 
 
 def existing(to):
-    """Backups that Stoa made there: {name, info}, newest first."""
+    """Backups that Stoa made there: {name, info, whole: about the last one of the whole PC}, newest first."""
     out = []
     for name in to.names():
         with contextlib.suppress(Problem, ValueError):
-            out.append(dict(json.loads(to.read(f"{name}/stoa-backup.json")), name=name))
+            out.append(dict(json.loads(to.read(f"{name}/stoa-backup.json")), name=name, whole=None))
+            out[-1]["whole"] = json.loads(to.read(f"{name}/whole-pc.json"))
     return sorted(out, key=lambda b: b.get("created", ""), reverse=True)
 
 
@@ -832,9 +922,11 @@ class Backup:
                 self._summary = m
             elif m.get("message_type") == "error":
                 self._unread.append(m.get("item") or "")
+            elif m.get("message_type") in ("problem", "facts"):   # from the helper
+                self._said[m["message_type"]] = m
 
-    def run(self):
-        """Make a backup now. Returns a summary; raises Problem or Stopped."""
+    def run(self, whole=False):
+        """Make a backup of the files now, and then of the whole PC too. Returns a summary; raises Problem or Stopped."""
         global _stopped
         _stopped = False
         with _alone():
@@ -843,13 +935,13 @@ class Backup:
             note(tried=time.time())
             try:
                 try:
-                    result = self._run()
+                    result = self._run(whole)
                 except (Problem, Stopped):
                     raise
                 except Exception as e:   # never fail without the person knowing
                     traceback.print_exc()
                     raise Problem("other", f"Something in Stoa went wrong: {e!r}", traceback.format_exc()[-1500:]) from e
-                note(last=time.time(), error=None, failing=None, unfinished=None, stopped=None, **result)
+                note(unfinished=None, stopped=None, **result)
                 return result
             except Problem as e:
                 if e.code == "login":
@@ -861,9 +953,10 @@ class Backup:
                 for s, old in before.items():
                     signal.signal(s, old)
 
-    def _run(self):
+    def _run(self, whole):
         self._tell("connecting")
         self.to.open()
+        self._keep_address()
         with contextlib.suppress(Problem):
             self.restic("unlock")   # left behind by a backup that was cut off
         try:
@@ -883,20 +976,61 @@ class Backup:
         try:
             result = self._copy()
         except Problem as e:
-            if e.code == "full":   # don't leave the NAS full to the brim with half a backup
-                with contextlib.suppress(Problem):
-                    self._repair_index()
-                    self.restic("prune", "-q", "--max-repack-size", "0")
-                    note(unfinished=None)
+            if e.code == "full":
+                self._make_room()
             if e.code != "other":
                 raise
             self._tell("repairing")   # a file on the NAS was cut off, for example by a power cut
             self._repair()
             result = self._copy()
         self._tell("tidying")
-        self.restic("forget", "--group-by", "", *KEEP, "-q")
+        self.restic("forget", "--tag", "", "--group-by", "", *KEEP, "-q")   # only those without a tag
+        note(last=time.time(), error=None, failing=None, **result)
+        if whole:
+            try:
+                self._whole()
+            except Problem as e:   # the files are safe
+                if e.code == "full":
+                    self._make_room()
+                st = state()
+                note(whole_error={"code": e.code, "text": e.text, "detail": e.detail},
+                     whole_failing=st.get("whole_failing") or time.time())
         self._look_after(result)
         return result
+
+    def _make_room(self):
+        """Don't leave the NAS full to the brim with half a backup."""
+        with contextlib.suppress(Problem):
+            self._repair_index()
+            self.restic("prune", "-q", "--max-repack-size", "0")
+            note(unfinished=None)
+
+    def _keep_address(self):
+        """A NAS can get another address at any time."""
+        conf, to = load(), self.conf["to"]
+        if conf.get("name") == self.conf["name"] and to.get("address") and conf["to"].get("address") not in (None, to["address"]):
+            conf["to"]["address"] = to["address"]
+            save(conf)
+
+    def _whole(self):
+        """The whole PC. The helper runs as root, so that it can read everything."""
+        self._summary, self._unread, self._said = {}, [], {}
+        self._tell("whole")
+        note(whole_tried=time.time())
+        rc, out, err = _call(["pkexec", WHOLE_HELPER, "run"], dict(os.environ), line=self._status, as_root=True)
+        said, s = self._said, self._summary
+        if said.get("problem"):
+            raise Problem(said["problem"]["code"], said["problem"]["text"], said["problem"].get("detail", ""))
+        if rc or not s.get("snapshot_id"):
+            raise Problem("allow" if rc in (126, 127) else "other", "Stoa couldn't back up the whole PC.", err.strip()[-600:])
+        about = dict(said.get("facts") or {}, size=s.get("total_bytes_processed", 0), files=s.get("total_files_processed", 0),
+                     time=time.time())
+        about.pop("message_type", None)
+        self.to.write(f"{self.conf['name']}/whole-pc.json", json.dumps(about, indent=1) + "\n")
+        self._tell("tidying")
+        self.restic("forget", "--tag", WHOLE, "--group-by", "", *KEEP_WHOLE, "-q")
+        note(whole_last=time.time(), whole_size=about["size"], whole_sent=s.get("data_added", 0), whole_took=s.get("total_duration", 0),
+             whole_error=None, whole_failing=None)
 
     def _copy(self):
         self._summary, self._unread = {}, []
@@ -965,10 +1099,12 @@ class Backup:
 
     # -------------------------------------------------------- getting files back
 
-    def versions(self):
-        """All versions, newest first: {id, time (seconds), folders}"""
+    def versions(self, whole=False):
+        """All versions of the files, or of the whole PC, newest first: {id, time (seconds), folders}"""
         out = []
         for s in json.loads(self.restic("snapshots", "--json", "--no-lock") or "[]") or []:
+            if (WHOLE in (s.get("tags") or [])) != whole:
+                continue
             when = datetime.datetime.fromisoformat(re.sub(r"(\.\d{6})\d*", r"\1", s["time"]).replace("Z", "+00:00"))
             out.append({"id": s["id"], "time": when.timestamp(), "folders": s["paths"],
                         "name": when.strftime("%Y-%m-%d %H.%M.%S")})
@@ -1117,6 +1253,21 @@ def quiet():
     return None
 
 
+def _time_for(every, last, now):
+    if every == "day":   # once a day, however short the PC is on
+        morning = datetime.datetime.fromtimestamp(now - 4 * 3600).replace(hour=0, minute=0, second=0, microsecond=0)
+        return last < morning.timestamp() + 4 * 3600
+    return now - last >= EVERY[every] - 900
+
+
+def whole_due(conf, st, now=None):
+    """Is it time for a backup of the whole PC? At most once a day: there's a lot to look at."""
+    now = now or time.time()
+    if not conf.get("whole") or st.get("whole_error") and now - st.get("whole_tried", 0) < DAY / 4:
+        return False
+    return _time_for("week" if conf.get("every") == "week" else "day", st.get("whole_last", 0), now)
+
+
 def due(conf, st, now=None):
     """Is it time for the next one?"""
     now = now or time.time()
@@ -1127,11 +1278,7 @@ def due(conf, st, now=None):
     if (st.get("error") or {}).get("code") in ("full", "readonly", "share") and \
             (not st.get("last") or now - st.get("tried", 0) < DAY / 2):
         return False
-    last = st.get("last", 0)
-    if conf.get("every", "day") == "day":   # once a day, however short the PC is on
-        morning = datetime.datetime.fromtimestamp(now - 4 * 3600).replace(hour=0, minute=0, second=0, microsecond=0)
-        return last < morning.timestamp() + 4 * 3600
-    return now - last >= EVERY[conf["every"]] - 900
+    return _time_for(conf.get("every", "day"), st.get("last", 0), now) or whole_due(conf, st, now)
 
 
 def trouble(conf, st, now=None):
@@ -1143,4 +1290,8 @@ def trouble(conf, st, now=None):
         return e["text"]
     if since and now - since > max(3 * DAY, 2 * EVERY[conf.get("every", "day")]):
         return e.get("text") or "There was no backup for a while."
+    w = st.get("whole_error")
+    if conf.get("whole") and w and now - (st.get("whole_last") or st.get("whole_failing") or now) > \
+            max(3 * DAY, 2 * EVERY[conf.get("every", "day")]):
+        return f"Your files are backed up, but the whole PC isn't: {w['text']}"
     return None

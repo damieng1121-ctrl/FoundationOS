@@ -19,6 +19,10 @@ window.background { background-color: #121829; color: #e8ecf5; }
 .f-title { font-size: 20px; font-weight: 800; }
 .f-subtitle { color: #c9d3ea; }
 .f-muted { color: #8a93aa; }
+.f-warn { color: #ffb36b; }
+.f-bar trough { background: #0d1322; border: none; border-radius: 6px; min-height: 10px; }
+.f-bar progress { background: #4f8cff; border: none; border-radius: 6px; min-height: 10px; }
+.f-bar text { color: #c9d3ea; font-size: 12px; }
 .f-h2 { font-size: 15px; font-weight: 700; }
 .f-search { background: #0d1322; color: #ffffff; border: 1px solid #2a3550; border-radius: 10px; padding: 8px 12px; font-size: 14px; }
 .f-app { background: transparent; color: #e8ecf5; border: none; border-radius: 10px; padding: 8px; }
@@ -73,7 +77,7 @@ def fit_size(width, height, margin=60):
 def is_live():
     try:
         with open("/proc/cmdline") as f:
-            return "boot=casper" in f.read().split()
+            return "boot=casper" in f.read().split() or os.environ.get("STOA_LIVE") == "1"
     except OSError:
         return False
 

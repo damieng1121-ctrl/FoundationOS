@@ -263,7 +263,8 @@ least one administrator, and you can't remove or demote yourself.
 
 ## Backup
 
-**Backup** (`stoa-backup`, also in Settings) keeps a copy of your files on a NAS or another drive, by itself:
+**Backup** (`stoa-backup`, also in Settings) keeps a copy of your files, or of the whole PC, on a NAS or another drive, by
+itself:
 
 - **To a NAS** such as a Synology: Stoa finds it on the network, or you type its name or address. You sign in with
   the user name and password of the NAS and choose a shared folder. Its file sharing (SMB) has to be on.
@@ -276,11 +277,18 @@ least one administrator, and you can't remove or demote yourself.
   ordinary folders, or puts everything back, also on a new PC: Stoa then offers to install the missing apps.
 - **If something's wrong**, Stoa says so: a notification, Task Manager > Health and the window itself. Once a week it
   checks that the backup can still be read, and repairs what was damaged.
-- **It isn't a copy of the whole system.** After a new drive you install Stoa first, then put your files back.
+- **The whole PC as well**, if you tick that: Stoa with its programs, settings and everyone's files, once a day at most.
+  It shares what's in both with the backup of your files, so it takes less room than it seems.
+
+**Putting a whole PC back** (after a dead drive, or to move to a new one): start from the Stoa USB stick, open **Backup** and
+choose *Put a whole PC back*. It erases the drive that you choose, puts everything on it and makes it start by itself, in an
+old (BIOS) or newer (UEFI) PC. It can encrypt the drive on the way, whether or not the old one was. The stick's Stoa has to
+be 0.2.0+110 or later: with an older one, install the newest from **Updates** in the USB session first.
 
 The copies are made by [restic](https://restic.net), always encrypted. The key is in the backup's folder, so whoever can
-open that folder can read the backup, unless you lock it with a password of your own. `READ ME.txt` in there says how to
-get the files back without Stoa. The code is in `/usr/lib/stoa/backup.py`.
+open that folder can read the backup, unless you lock it with a password of your own. That matters more for a whole PC: it
+holds everyone's files and every saved password. `READ ME.txt` in there says how to get the files back without Stoa. The
+code is in `/usr/lib/stoa/backup.py` and `/usr/lib/stoa/whole-pc`.
 
 ## Drives
 
@@ -307,15 +315,30 @@ Stoa menu) shows them in one place:
 |---|---|
 | **Antivirus** (ClamAV) | Scans programs, installers, archives, scripts and macro documents as they arrive in Downloads/Desktop, and every file before `stoa install`/the Store installs it (.exe, .msi, .deb, AppImage, .fpkg). Threats go to quarantine (restore or delete). Quick and full scans on demand. Signatures update daily. Especially useful because Stoa can run Windows programs, and ClamAV knows Windows malware well. |
 | **Firewall** (ufw) | On by default: nothing on the network can connect in; everything you open works, and printer discovery is allowed. |
-| **Drive encryption** (LUKS2) | Tick **Encrypt system** in the installer. Everything except a small `/boot` (kernel and start-up files, no personal data) is encrypted; the PC asks for the password once at start-up. A stolen laptop's files are unreadable. |
+| **Drive encryption** (LUKS2) | Turn it on at any time in **Drive encryption** (Stoa Protect → *Turn on…*), without reinstalling, or tick **Encrypt system** in the installer. Everything on Stoa's drive except a small `/boot` (kernel and start-up files, no personal data) is encrypted; the PC asks for the password once at start-up. A stolen laptop's files are unreadable. |
 | **TPM unlock** | On an encrypted install, Stoa Protect → *Unlock automatically with the TPM*: the TPM chip releases the key only on this PC with its firmware/Secure Boot settings unchanged (PCR 7, via Clevis), so the drive stays locked if moved to another computer. Kernel updates don't affect it. The password always works as the backup. |
 | **Always on** | Automatic security updates, AppArmor app confinement, Flatpak sandboxing for Store apps, sandboxed Stoa AI apps. |
 
 Honest limits: TPM-only unlock protects a stolen *drive*, but someone with the whole powered-off PC can boot
 it to the login screen (the Stoa password then protects your account); for the highest protection keep
 typing the disk password. ClamAV is signature-based - it catches known malware, not every brand-new threat,
-so the usual care with unknown downloads and links still matters. Encryption has to be chosen at install
-time; an existing install can't be encrypted in place.
+so the usual care with unknown downloads and links still matters. Drive encryption covers Stoa's own drive only: other
+drives in the PC, and a Windows next to Stoa, stay readable. If its password and its recovery key are both lost, so are the
+files.
+
+### Encrypting after installing
+
+**Drive encryption** (`stoa-encrypt`) asks for a password, shows a recovery key and prepares the PC. At the next start, Stoa's
+start-up screen asks for that password, makes 32 MB of room at the end of the drive and puts the encryption's header at its
+beginning, which takes a minute or so. Stoa then starts as usual and encrypts the drive while you use it. Restarting,
+switching off or a power cut in between does no harm: it carries on at the next start.
+
+- It needs Stoa on an ordinary ext4 partition with a separate `/boot`, which is what the installer makes. For anything else,
+  back up the whole PC and put it back encrypted from the USB stick.
+- The same window changes the password and the recovery key later. To turn encryption off, put a backup of the whole PC back
+  without a password.
+- How it works is explained in `/usr/lib/stoa/encrypt`. The part that runs before Stoa starts is
+  `/usr/share/initramfs-tools/scripts/init-premount/stoa-encrypt`.
 
 ## Updating Stoa without reinstalling
 

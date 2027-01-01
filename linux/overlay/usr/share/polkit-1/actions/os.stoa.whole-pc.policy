@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Stoa</vendor>
+  <!-- One rule for each thing that the helper can do: the password is asked for once, when someone chooses to back up the
+       whole PC. The backups after that run by themselves, and only for that person (the helper checks it). -->
+  <action id="os.stoa.whole-pc.on">
+    <description>Back up the whole PC</description>
+    <message>Stoa needs your password to back up the whole PC. The backup then holds everything that's on it, also other people's files.</message>
+    <icon_name>deja-dup</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/stoa/whole-pc</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">on</annotate>
+  </action>
+  <action id="os.stoa.whole-pc.off">
+    <description>Stop backing up the whole PC</description>
+    <message>Stoa needs your password to stop backing up the whole PC</message>
+    <icon_name>deja-dup</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>yes</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/stoa/whole-pc</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">off</annotate>
+  </action>
+  <action id="os.stoa.whole-pc.run">
+    <description>Make a backup of the whole PC now</description>
+    <message>Stoa needs your password to back up the whole PC</message>
+    <icon_name>deja-dup</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>yes</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/stoa/whole-pc</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">run</annotate>
+  </action>
+  <action id="os.stoa.whole-pc.disks">
+    <description>See which drives this PC has</description>
+    <message>Stoa needs your password to look at this PC's drives</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/stoa/whole-pc</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">disks</annotate>
+  </action>
+  <action id="os.stoa.whole-pc.put-back">
+    <description>Put a whole PC back onto a drive</description>
+    <message>Stoa needs your password to erase a drive and put a whole PC back onto it</message>
+    <icon_name>drive-harddisk</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/stoa/whole-pc</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">put-back</annotate>
+  </action>
+</policyconfig>
