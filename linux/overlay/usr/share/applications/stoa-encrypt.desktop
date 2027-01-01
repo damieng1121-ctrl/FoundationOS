@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Drive encryption
+Comment=Protect everything on this PC's drive with a password, like BitLocker on Windows
+Exec=stoa-encrypt
+Icon=security-high
+Categories=System;Settings;
+Keywords=encrypt;encryption;bitlocker;luks;password;lock;protect;security;recovery key;stolen;lost;

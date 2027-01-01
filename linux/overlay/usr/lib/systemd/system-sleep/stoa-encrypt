@@ -1,0 +1,13 @@
+#!/bin/sh
+# While the drive is being encrypted: pause before the PC sleeps, and carry on afterwards.
+[ -f /etc/stoa/encrypt/plan ] || exit 0
+case "$1" in
+    pre)
+        systemctl is-active -q stoa-encrypt.service || exit 0
+        systemctl stop stoa-encrypt.service
+        touch /run/stoa-encrypt/asleep ;;
+    post)
+        [ -f /run/stoa-encrypt/asleep ] || exit 0
+        rm -f /run/stoa-encrypt/asleep
+        systemctl start --no-block stoa-encrypt.service ;;
+esac

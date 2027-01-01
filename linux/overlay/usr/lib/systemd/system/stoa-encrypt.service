@@ -1,0 +1,20 @@
+[Unit]
+Description=Encrypt the drive that Stoa runs from
+Documentation=file:/usr/lib/stoa/encrypt
+ConditionPathExists=/etc/stoa/encrypt
+RequiresMountsFor=/boot /var
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/lib/stoa/encrypt run
+# It finishes the 16 MB it's working on first. What's left is done at the next start.
+KillMode=mixed
+TimeoutStopSec=90
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+OOMScoreAdjust=-1000
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

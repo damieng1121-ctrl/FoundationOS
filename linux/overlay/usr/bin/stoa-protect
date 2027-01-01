@@ -218,6 +218,16 @@ def encryption_status():
     return True, os.path.exists(TPM_MARK)
 
 
+def encrypting():
+    """What the encryption that was turned on after installing is doing, or None when that isn't going on."""
+    if not os.path.isdir("/etc/stoa/encrypt"):
+        return None
+    try:
+        return json.loads(subprocess.run(["/usr/lib/stoa/encrypt", "status"], capture_output=True, text=True, timeout=10).stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
 def root_helper(*args, stdin=None):
     cmd = ["pkexec", HELPER, *args] if shutil.which("pkexec") else ["sudo", HELPER, *args]
     return subprocess.run(cmd, input=stdin, capture_output=True, text=True)
@@ -303,8 +313,13 @@ def window():
 
     # --- Encryption
     enc, enc_row, enc_desc = card("Drive encryption", "")
-    tpm_btn = ui.css(Gtk.Button(halign=Gtk.Align.START, no_show_all=True), "f-ghost")
-    enc.pack_start(tpm_btn, False, False, 0)
+    enc_buttons = Gtk.Box(spacing=8)
+    enc_btn, tpm_btn = (ui.css(Gtk.Button(no_show_all=True), "f-ghost") for _ in range(2))
+    enc_btn.connect("clicked", lambda *_: ui.spawn("stoa-encrypt"))
+    enc_btn.show()
+    for b in (enc_btn, tpm_btn):
+        enc_buttons.pack_start(b, False, False, 0)
+    enc.pack_start(enc_buttons, False, False, 0)
 
     # --- Always on
     card("Always on", "Security updates install automatically • Apps are confined by AppArmor • Store apps "
@@ -336,9 +351,17 @@ def window():
         fw_desc.set_text("On - other computers can't connect to this one. Printers, sharing and everything "
                          "you open still work." if on else "Off - turn it on to block incoming connections.")
         encrypted, tpm = encryption_status()
-        if not encrypted:
-            enc_desc.set_text("Off. Your files are readable if someone removes the drive. Encryption is "
-                              "chosen when installing Stoa (\"Encrypt system\").")
+        now = encrypting()
+        enc_btn.set_label("Show…" if now else "Manage…" if encrypted else "Turn on…")
+        if now:
+            size, done = now.get("size") or 0, now.get("done") or 0
+            enc_desc.set_text({"encrypting": f"Your drive is being encrypted now: {100 * done // size if size else 0}% done. You can use the PC "
+                                             "as usual.",
+                               "password": "Encrypting your drive has paused. It needs your password to carry on.",
+                               "restart": "Ready. Encrypting starts when you restart the PC."}.get(now.get("state"), "Your drive is being encrypted."))
+            tpm_btn.hide()
+        elif not encrypted:
+            enc_desc.set_text("Off. Anyone who takes the drive out of this PC can read your files. You can turn it on without reinstalling.")
             tpm_btn.hide()
         else:
             has_tpm = os.path.exists("/dev/tpmrm0")

@@ -235,10 +235,13 @@ class StartMenu(Popup):
             c.destroy()
         self.matches = []
         for a in apps.all_apps():
-            hay = " ".join(filter(None, [a.get_name(), a.get_description() or "", a.get_id() or "",
+            name = a.get_name().lower()
+            hay = " ".join(filter(None, [a.get_description() or "", a.get_id() or "",
                                          " ".join(a.get_keywords() if hasattr(a, "get_keywords") else [])])).lower()
-            if q in hay:
-                score = 0 if a.get_name().lower().startswith(q) else 1
+            # Enter opens the first one: the name counts for more than what an app says about itself.
+            score = next((n for n, fits in enumerate((name.startswith(q), re.search(r"\b" + re.escape(q), name),
+                                                      q in name, q in hay)) if fits), None)
+            if score is not None:
                 self.matches.append((score, a))
         self.matches.sort(key=lambda m: (m[0], m[1].get_name().lower()))
         self.results.pack_start(theme.css(Gtk.Label(label="Best matches" if self.matches else "No apps found",

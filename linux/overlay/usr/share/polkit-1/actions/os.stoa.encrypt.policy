@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Stoa</vendor>
+  <!-- The last three also need the drive's own password, which the helper checks. That's enough for someone at the PC. -->
+  <action id="os.stoa.encrypt.turn-on">
+    <description>Encrypt this PC's drive</description>
+    <message>Stoa needs your password to encrypt this PC's drive</message>
+    <icon_name>security-high</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/stoa/encrypt</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">turn-on</annotate>
+  </action>
+  <action id="os.stoa.encrypt.not-now">
+    <description>Don't encrypt this PC's drive after all</description>
+    <message>Stoa needs your password to leave this PC's drive unencrypted</message>
+    <icon_name>security-high</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/stoa/encrypt</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">not-now</annotate>
+  </action>
+  <action id="os.stoa.encrypt.go-on">
+    <description>Carry on encrypting this PC's drive</description>
+    <message>Stoa needs your password to carry on encrypting this PC's drive</message>
+    <icon_name>security-high</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/stoa/encrypt</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">go-on</annotate>
+  </action>
+  <action id="os.stoa.encrypt.password">
+    <description>Change the password of this PC's encrypted drive</description>
+    <message>Stoa needs your password to change the one of the encrypted drive</message>
+    <icon_name>security-high</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/stoa/encrypt</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">password</annotate>
+  </action>
+  <action id="os.stoa.encrypt.recovery">
+    <description>Make a new recovery key for this PC's encrypted drive</description>
+    <message>Stoa needs your password to set a new recovery key</message>
+    <icon_name>security-high</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/stoa/encrypt</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">recovery</annotate>
+  </action>
+</policyconfig>

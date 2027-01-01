@@ -119,7 +119,7 @@ set -e
 if [ "$1" = configure ] || [ "$1" = triggered ]; then /usr/lib/stoa/fix-wine || true; fi
 [ "$1" = configure ] || exit 0
 systemctl daemon-reload 2>/dev/null || true
-systemctl enable stoa-refresh.timer stoa-select-session.service 2>/dev/null || true
+systemctl enable stoa-refresh.timer stoa-select-session.service stoa-encrypt.service 2>/dev/null || true
 gtk-update-icon-cache -f /usr/share/icons/hicolor 2>/dev/null || true
 /usr/lib/stoa/app-names || true
 update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator /usr/bin/stoa-terminal 60 >/dev/null || true
@@ -200,6 +200,10 @@ EOF
 cat > "$STAGE/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
+if [ "$1" = remove ] && [ -e /etc/stoa/encrypt ]; then
+  echo "Stoa is encrypting this PC's drive, and without Stoa it wouldn't start any more. Let that finish first." >&2
+  exit 1
+fi
 # The Python bytecode postinst made: remove it so dpkg can remove Stoa's folders cleanly.
 if [ "$1" = remove ]; then
   update-alternatives --remove x-terminal-emulator /usr/bin/stoa-terminal >/dev/null 2>&1 || true

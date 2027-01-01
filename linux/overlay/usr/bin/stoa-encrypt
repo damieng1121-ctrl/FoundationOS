@@ -1,0 +1,332 @@
+#!/usr/bin/python3
+"""Drive encryption: encrypt the drive that Stoa runs from, see how that's going, and change its password or recovery key.
+
+The work is done by /usr/lib/stoa/encrypt, which also explains how.
+"""
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, "/usr/lib/stoa")
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk  # noqa: E402
+
+import newdrive_ui as parts  # noqa: E402
+import stoa_ui as ui  # noqa: E402
+from drives import human  # noqa: E402
+from newdrive_ui import V, label, words  # noqa: E402
+
+HELPER = "/usr/lib/stoa/encrypt"
+
+
+def status():
+    try:
+        return json.loads(subprocess.run([HELPER, "status"], capture_output=True, text=True, timeout=120).stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {"state": "off", "cannot": "Stoa can't see how this PC's drive is set up."}
+
+
+def how_long(seconds):
+    minutes = max(1, round(seconds / 60))
+    if minutes >= 90:
+        return f"about {round(minutes / 60)} hours"
+    return "about a minute" if minutes == 1 else f"about {minutes if minutes < 10 else 5 * round(minutes / 5)} minutes"
+
+
+def last_whole_backup():
+    """When the whole PC was backed up last, or None."""
+    import backup
+    return backup.state().get("whole_last") if backup.load().get("whole") else None
+
+
+class Window(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Drive encryption")
+        self.set_default_size(*ui.fit_size(640, 660))
+        self.set_icon_name("security-high")
+        self.connect("delete-event", self._closing)
+        self.connect("destroy", Gtk.main_quit)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.add(self.stack)
+        self.stack.add(Gtk.Spinner(active=True, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, width_request=32, height_request=32))
+        self.asking, self.busy, self.shown, self.timer = None, False, None, 0
+        self.look()
+
+    # ------------------------------------------------------------ pages
+
+    def page(self, title, *what, buttons=()):
+        """A new page: a title, its parts below each other, and buttons at the bottom right."""
+        box = Gtk.Box(orientation=V, spacing=14, border_width=20)
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        inside = Gtk.Box(orientation=V, spacing=14)
+        inside.pack_start(label(title, "f-title"), False, False, 0)
+        for w in what:
+            inside.pack_start(w, False, False, 0)
+        sw.add(inside)
+        box.pack_start(sw, True, True, 0)
+        row = Gtk.Box(spacing=10, halign=Gtk.Align.END)
+        for b in buttons:
+            row.pack_start(b, False, False, 0)
+        if buttons:
+            box.pack_start(row, False, False, 0)
+        old = self.stack.get_visible_child()
+        box.show_all()
+        self.stack.add(box)
+        self.stack.set_visible_child(box)
+        if buttons:                       # Enter in a field presses the last one
+            buttons[-1].set_can_default(True)
+            buttons[-1].grab_default()
+        if old:
+            GLib.timeout_add(400, lambda: self.stack.remove(old) and False)
+        return box
+
+    @staticmethod
+    def button(text, clicked, style="f-ghost"):
+        b = ui.css(Gtk.Button(label=text), style)
+        b.connect("clicked", lambda *_: clicked())
+        return b
+
+    @staticmethod
+    def card(*what):
+        box = ui.css(Gtk.Box(orientation=V, spacing=6), "f-card")
+        for w in what:
+            box.pack_start(w, False, False, 0)
+        return box
+
+    def look(self):
+        """Show what fits how far it is, and keep looking."""
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+
+        def find():
+            st = status()
+            GLib.idle_add(lambda: self.show_state(st) and False)
+        threading.Thread(target=find, daemon=True).start()
+
+    def show_state(self, st):
+        state = st.get("state")
+        if self.busy:
+            return
+        if state == "encrypting" and self.shown == "encrypting":
+            self.progress(st)
+        elif state != self.shown:
+            self.shown = state
+            {"restart": self.restart_page, "encrypting": self.encrypting_page, "password": self.password_page,
+             "on": self.on_page}.get(state, self.start_page)(st)
+        if state in ("encrypting", "password"):
+            self.timer = GLib.timeout_add_seconds(3, self._again)
+
+    def _again(self):
+        self.timer = 0
+        self.look()
+        return False
+
+    # ------------------------------------------------------------ turning it on
+
+    def start_page(self, st):
+        above = []
+        if st.get("why"):
+            texts = {"declined": "Nothing was encrypted, because the password wasn't typed when the PC started. You can try again.",
+                     "failed": "Encrypting didn't start, and nothing on the drive was changed. You can try again."}
+            above.append(self.card(words(texts.get(st["why"], texts["failed"]))))
+            if st["why"] == "failed" and st.get("detail"):
+                more = Gtk.Expander(label="What happened")
+                more.add(words(st["detail"][-1500:], "f-muted", selectable=True))
+                above[-1].pack_start(more, False, False, 0)
+        intro = words("Without encryption, anyone who takes the drive out of this PC can read everything on it. With it, nobody can without "
+                      "your password. Nothing is reinstalled, and all your files, apps and games stay where they are.")
+        if st.get("cannot"):
+            self.page("Encrypt this PC", *above, intro, self.card(label("That isn't possible right now", "f-h2"), words(st["cannot"], "f-muted")),
+                      buttons=[self.button("Close", self.close)])
+            return
+        takes = how_long(st["size"] / ((50 if st.get("spins") else 150) * 1e6)) if st.get("size") else "a few hours"
+        points = self.card(label("Good to know", "f-h2"), *(words("•  " + t, "f-muted") for t in (
+            "Every time the PC starts, it asks for this password first, before you sign in.",
+            "If both the password and the recovery key are lost, so are your files. Nobody can open the drive then.",
+            "It's only for the drive that Stoa is on. Other drives in this PC stay readable, and so does a Windows next to Stoa.",
+            f"It takes {takes} in the background. You can use the PC, restart it or switch it off in the meantime.")))
+        when = last_whole_backup()
+        backup_card = Gtk.Box(orientation=V, spacing=6)
+        self.sure = Gtk.CheckButton(label="Go on without a backup of the whole PC")
+        if when and time.time() - when < 8 * 86400:
+            self.sure.set_active(True)
+            backup_card.pack_start(words(f"✓  The whole PC was backed up on {time.strftime('%A at %H:%M', time.localtime(when))}.", "f-muted"),
+                                   False, False, 0)
+        else:
+            row = self.card(label("Back up the whole PC first", "f-h2"),
+                            words("Every part of the drive is rewritten. That's safe when the power fails, but not when the drive itself is "
+                                  "failing: then only a backup gets your files back." if not when else
+                                  "The last backup of the whole PC is more than a week old.", "f-muted"),
+                            self.button("Open Backup", lambda: ui.spawn("stoa-backup")), self.sure)
+            row.get_children()[2].set_halign(Gtk.Align.START)
+            backup_card.pack_start(row, False, False, 0)
+        go = self.button("Continue", self.choose_password, "f-primary")
+        go.set_sensitive(self.sure.get_active())
+        self.sure.connect("toggled", lambda b: go.set_sensitive(b.get_active()))
+        self.page("Encrypt this PC", *above, intro, points, backup_card, buttons=[self.button("Cancel", self.close), go])
+
+    def start_over(self):
+        self.shown = None
+        self.look()
+
+    def choose_password(self):
+        fields, wrong = parts.Passwords(), words("", "f-warn")
+
+        def chosen():
+            password, bad = fields.password()
+            wrong.set_text(bad or "")
+            if not bad:
+                self.recovery_page(lambda key: self._get_ready(password, key), self.choose_password)
+        self.page("Choose a password for starting the PC", words(
+            "You type it every time the PC starts, before you sign in. It can be a different one from the password that you sign in with, and a "
+            "few words that you can remember are better than one short, difficult word."), fields, wrong,
+            buttons=[self.button("Back", self.start_over), self.button("Continue", chosen, "f-primary")])
+        fields.one.grab_focus()
+
+    def recovery_page(self, then, back):
+        """Show a new recovery key, and go on once the person has kept it."""
+        key = parts.new_recovery_key()
+        shown = parts.RecoveryKey(self, key, f"the PC “{socket.gethostname()}”", avoid=("/",))
+        kept = Gtk.CheckButton(label="I've kept the recovery key somewhere that isn't on this PC")
+        go = self.button("Continue", lambda: then(key), "f-primary")
+        go.set_sensitive(False)
+        kept.connect("toggled", lambda b: go.set_sensitive(b.get_active()))
+        self.page("Keep this recovery key", words("It opens the drive if you ever forget the password. Without one of the two, your files can't be "
+                                                  "read any more. This key is only shown now."), shown, kept,
+                  buttons=[self.button("Back", back), go])
+        kept.grab_focus()
+
+    def _get_ready(self, password, key):
+        self.work("Getting ready", "turn-on", {"password": password, "recovery": parts.as_typed(key)},
+                  "This takes a minute or two. Nothing on the drive changes yet.")
+
+    def work(self, title, op, request, text=""):
+        """Run the helper, then look how things are."""
+        self.busy = True
+
+        def ended(said):
+            self.busy, self.shown = False, None
+            if said.get("error"):
+                self.failed(said["error"], said.get("detail"))
+            else:
+                self.look()
+        self.page(title, parts.HelperRun([HELPER, op], request, ended), words(text, "f-muted"))
+
+    def failed(self, text, detail):
+        what = [words(text)]
+        if detail:
+            more = Gtk.Expander(label="Details")
+            more.add(words(detail, "f-muted", selectable=True))
+            what.append(more)
+        self.page("That didn't work", *what, buttons=[self.button("OK", self.look, "f-primary")])
+
+    def restart_page(self, _st):
+        steps = self.card(*(words(t) for t in (
+            "1.  Close your programs and restart the PC.",
+            "2.  Stoa asks for your new password on its start-up screen. Type it there.",
+            "3.  It then gets the drive ready, which takes a minute or a few. Leave the PC on meanwhile. Should the power fail, it goes on at "
+            "the next start.",
+            "4.  Stoa starts as usual and encrypts the drive in the background.")))
+        self.page("Ready: restart to start encrypting", words("Nothing has changed on the drive yet."), steps,
+                  buttons=[self.button("Don't encrypt", self._not_now), self.button("Later", self.close),
+                           self.button("Restart now", parts.restart, "f-primary")])
+
+    def _not_now(self):
+        self.work("Taking it back", "not-now", {})
+
+    # ------------------------------------------------------------ while it's encrypting
+
+    def encrypting_page(self, st):
+        self.bar = ui.css(Gtk.ProgressBar(show_text=True), "f-bar")
+        self.small = words("", "f-muted")
+        self.page("Encrypting this PC's drive", self.bar, self.small, words(
+            "You can use the PC as usual, restart it or switch it off: it carries on at the next start. From now on the PC asks for your "
+            "password when it starts.", "f-muted"), buttons=[self.button("Close", self.close, "f-primary")])
+        self.progress(st)
+
+    def progress(self, st):
+        size, done = st.get("size") or 0, st.get("done") or 0
+        self.bar.set_fraction(done / size if size else 0)
+        self.bar.set_text(f"{100 * done // size if size else 0}%")
+        left = f", {how_long(st['left'])} left" if st.get("left") else ""
+        self.small.set_text(f"{human(done)} of {human(size)}{left}" if size else "Starting. It waits until the desktop is ready…")
+
+    def password_page(self, _st):
+        entry = ui.css(Gtk.Entry(visibility=False, placeholder_text="Password", activates_default=True), "f-search")
+        entry.get_accessible().set_name("Password")
+        go = self.button("Carry on", lambda: self.work("One moment", "go-on", {"password": entry.get_text()}), "f-primary")
+        self.page("Encrypting has paused", words("Type the password that you use when the PC starts. (Restarting the PC works too.)"), entry,
+                  buttons=[self.button("Close", self.close), go])
+        entry.grab_focus()
+
+    # ------------------------------------------------------------ once it's encrypted
+
+    def on_page(self, _st):
+        intro = words("Nobody can read this drive without your password or the recovery key. Stoa asks for the password when the PC starts.")
+        change = self.card(label("Password", "f-h2"), self.button("Change the password…", self._change_password))
+        key = self.card(label("Recovery key", "f-h2"), words("Lost it, never had one, or has someone seen it? Make a new one. An old one then stops working.",
+                                                             "f-muted"), self.button("Make a new recovery key…", self._change_recovery))
+        for c in (change, key):
+            c.get_children()[-1].set_halign(Gtk.Align.START)
+        off = words("To turn encryption off, back up the whole PC in Backup and put it back from the Stoa USB stick without a password.", "f-muted")
+        self.page("This PC's drive is encrypted", intro, change, key, off, buttons=[self.button("Close", self.close, "f-primary")])
+
+    def _ask_password(self, title, text, extra=None):
+        """The password now (and whatever 'extra' has fields for), or None."""
+        d, _go, area = parts.question(self, "Drive encryption", "Continue")
+        entry = ui.css(Gtk.Entry(visibility=False, activates_default=True), "f-search")
+        entry.get_accessible().set_name("The password now")
+        for w in (words(title, "f-title"), words(text, "f-muted"), label("The password now, or the recovery key"), entry,
+                  *([label("The new password"), extra] if extra else [])):
+            area.pack_start(w, False, False, 0)
+        wrong = words("", "f-warn")
+        area.pack_start(wrong, False, False, 0)
+        d.show_all()
+        got = None
+        while d.run() == Gtk.ResponseType.OK:
+            new, bad = extra.password() if extra else (None, None)
+            if not entry.get_text():
+                bad = "Type the password that you use now."
+            if not bad:
+                got = entry.get_text(), new
+                break
+            wrong.set_text(bad)
+        d.destroy()
+        return got
+
+    def _change_password(self):
+        got = self._ask_password("Change the password", "It's the one for starting the PC. Your password for signing in is another one, and doesn't change.",
+                                 parts.Passwords(called="New password"))
+        if got:
+            self.work("Changing the password", "password", {"password": got[0], "new": got[1]})
+
+    def _change_recovery(self):
+        got = self._ask_password("A new recovery key", "The old one stops working once the new one is set.")
+        if got:
+            self.recovery_page(lambda key: self.work("Setting the new recovery key", "recovery",
+                                                     {"password": got[0], "recovery": parts.as_typed(key)}), self.start_over)
+
+    def _closing(self, *_):
+        if not self.busy:
+            return False
+        self.iconify()       # getting ready is a matter of a minute, and it mustn't be cut off halfway
+        return True
+
+
+def main():
+    ui.apply_css()
+    Window().show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    if os.geteuid() == 0:
+        sys.exit("Open this as yourself, not as root.")
+    main()

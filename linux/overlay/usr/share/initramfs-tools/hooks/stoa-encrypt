@@ -1,0 +1,21 @@
+#!/bin/sh
+# Puts what's needed to encrypt Stoa's drive into the start-up image, while there's a plan for that (/usr/lib/stoa/encrypt).
+
+PREREQ="cryptroot"
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+    prereqs) prereqs; exit 0 ;;
+esac
+
+[ -f /etc/stoa/encrypt/plan ] || exit 0
+
+. /usr/share/initramfs-tools/hook-functions
+
+mkdir -p "$DESTDIR/stoa-encrypt"
+cp /etc/stoa/encrypt/plan "$DESTDIR/stoa-encrypt/plan"
+for tool in /sbin/cryptsetup /sbin/dmsetup /sbin/e2fsck /sbin/resize2fs /sbin/losetup /sbin/blockdev /lib/cryptsetup/askpass; do
+    copy_exec "$tool"
+done
+copy_exec /usr/bin/dd /stoa-encrypt/dd
+copy_exec /usr/bin/cmp /stoa-encrypt/cmp
+manual_add_modules dm_crypt dm_snapshot algif_skcipher algif_hash aesni_intel xts aes sha256

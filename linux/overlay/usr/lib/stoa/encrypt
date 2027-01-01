@@ -1,0 +1,759 @@
+#!/usr/bin/python3 -I
+"""Encrypts the drive that Stoa runs from, without a reinstall, while the PC is used. Like BitLocker on Windows.
+
+  status             how it's going; anyone may ask
+  turn-on            get everything ready. It starts at the next start of the PC.
+                     stdin: {"password": "...", "recovery": ["...", "..."]}
+  not-now            take that back, as long as the PC hasn't been restarted
+  go-on              carry on when the password is missing. stdin: {"password": "..."}
+  password           another password. stdin: {"password": "the one now, or the recovery key", "new": "..."}
+  recovery           another recovery key. stdin: {"password": "...", "recovery": ["...", "..."]}
+  run                does the encrypting (stoa-encrypt.service)
+
+How it works:
+
+1. 'turn-on' makes the encryption's header (LUKS2) ahead of time, with the password and the recovery key in it, and puts it
+   on /boot with a plan. The password itself is never written to a drive.
+2. At the next start, the start-up image (initramfs-tools/scripts/init-premount/stoa-encrypt) asks for the password, makes
+   32 MB of room at the end of the file system and puts the header at the start of the partition. Each of these steps can be
+   repeated, so a power cut does no harm.
+3. Stoa then starts from the encrypted drive, with everything on it still readable. 'run' encrypts it from the end to the
+   start, 16 MB at a time, with the same library as 'cryptsetup reencrypt'. It can be stopped at any time and carries on at
+   the next start, until the start-up image unlocks a drive that is encrypted from start to end.
+"""
+import contextlib
+import ctypes as C
+import fcntl
+import glob
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+
+sys.path.insert(0, "/usr/lib/stoa")
+from newdrive import RECOVERY, add_key, add_recovery, header, name_for  # noqa: E402
+
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/root"}
+ETC = "/etc/stoa/encrypt"                # the plan, until everything is encrypted
+PLAN = f"{ETC}/plan"
+DONE = f"{ETC}/done"                     # the plan once everything is encrypted, until the start-up images are ordinary again
+ON_BOOT = "/boot/stoa-encrypt"           # what the start-up image needs, and how far it got ('state')
+RUN = "/run/stoa-encrypt"                # in memory only: the password while it's needed, and the progress
+KEY = f"{RUN}/key"
+PROGRESS = f"{RUN}/progress.json"
+OUTCOME = "/var/lib/stoa/encrypt.json"   # how it ended, for Stoa Protect
+CRYPTTAB = "/etc/crypttab"
+HOOK = "/etc/cryptsetup-initramfs/conf-hook"
+SHIFT = 16 << 20                         # the header's size; also how much is encrypted in one go
+MB = 1 << 20
+
+INSTEAD = ("You can still encrypt this PC: back up the whole PC with Backup, then put it back from the Stoa USB stick and tick "
+           "“Encrypt it with a password”.")
+
+
+class Trouble(Exception):
+    """Something the person can do something about; the text is shown as it is."""
+
+
+def out(**kw):
+    try:
+        print(json.dumps(kw), flush=True)
+    except BrokenPipeError:     # the window is gone: carry on without it
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+
+
+def run(*cmd, check=True, **kw):
+    r = subprocess.run(cmd, env=ENV, capture_output=True, text=True, **kw)
+    if check and r.returncode:
+        raise RuntimeError(f"{cmd[0]}: {(r.stderr or r.stdout).strip()[-600:] or f'exit {r.returncode}'}")
+    return r.stdout if check else r
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def write(path, text, mode=0o600):
+    """All of it or nothing, and on the drive when this returns."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    data = text if isinstance(text, bytes) else text.encode()
+    fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.fchmod(fd, mode)
+        while data:
+            data = data[os.write(fd, data):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(path + ".new", path)
+
+
+def outcome(state, **more):
+    os.makedirs(os.path.dirname(OUTCOME), exist_ok=True)
+    write(OUTCOME, json.dumps({"state": state, "when": time.time(), **more}), 0o644)
+
+
+def plan():
+    """The plan as a dictionary (the file is made of lines that the start-up image can read too), or {}."""
+    return dict(re.findall(r"^([A-Z_]+)=([\w./-]*)$", read(PLAN), re.M))
+
+
+def boot_state():
+    return read(f"{ON_BOOT}/state").strip()
+
+
+# ------------------------------------------------------------------ the drive
+
+def block(path):
+    """What lsblk knows about one drive or partition."""
+    try:
+        r = json.loads(run("lsblk", "-J", "-b", "-d", "-o", "PATH,TYPE,FSTYPE,PARTUUID,UUID,SIZE,ROTA,PKNAME", path))
+        return r["blockdevices"][0]
+    except (RuntimeError, ValueError, LookupError):
+        return {}
+
+
+def mounted(where):
+    return run("findmnt", "-nvo", "SOURCE", "--mountpoint", where, check=False).stdout.strip()
+
+
+def under(name):
+    """The partition that an open encrypted drive (/dev/mapper/…) is on. While it's being encrypted there's more in between."""
+    path = os.path.realpath(name)
+    while below := glob.glob(f"/sys/class/block/{os.path.basename(path)}/slaves/*"):
+        path = "/dev/" + os.path.basename(sorted(below)[0])
+    return path
+
+
+def encrypted_root():
+    """(partition, name) when Stoa runs from an encrypted drive."""
+    src = mounted("/")
+    if not src.startswith("/dev/mapper/") and block(src).get("type") != "crypt":
+        return None, None
+    name = read(f"/sys/class/block/{os.path.basename(os.path.realpath(src))}/dm/name").strip()
+    return under(src), name
+
+
+def file_system(size):
+    """Of the partition that Stoa is on. (The kernel tells this to everyone; looking at the partition itself needs root.)"""
+    v = os.statvfs("/")
+    return {"block": v.f_bsize, "free": v.f_bfree * v.f_bsize, "groups": -(-size // (8 * v.f_bsize ** 2))}
+
+
+def kernels():
+    return sorted(os.path.basename(p)[len("vmlinuz-"):] for p in glob.glob("/boot/vmlinuz-*"))
+
+
+def on_battery():
+    for s in glob.glob("/sys/class/power_supply/*"):
+        if read(f"{s}/type").strip() == "Mains" and read(f"{s}/online").strip() == "1":
+            return False
+    return any(read(f"{s}/type").strip() == "Battery" and read(f"{s}/scope").strip() != "Device" and
+               read(f"{s}/status").strip() == "Discharging" for s in glob.glob("/sys/class/power_supply/*"))
+
+
+def room_for_changes(fs):
+    """How much the start-up image may have to write to /boot before it changes the file system (see 'make_room' there): what
+    was in the last 32 MB, and the tables of the whole file system."""
+    tables = fs["groups"] * 64
+    copies = 2 + sum(1 for base in (3, 5, 7) for n in range(1, 30) if base ** n < fs["groups"])
+    return 2 * SHIFT + 2 * fs["block"] * fs["groups"] + tables * copies + 8 * MB
+
+
+def look():
+    """What has to be known before starting, without any rights. Raises Trouble when this drive can't be encrypted this way."""
+    if "boot=casper" in read("/proc/cmdline").split():
+        raise Trouble("Stoa is running from the USB stick. Start the PC from its own drive first.")
+    if encrypted_root()[0]:
+        raise Trouble("This drive is encrypted already.")
+    root, boot = block(mounted("/")), mounted("/boot")
+    if root.get("type") != "part" or not root.get("partuuid"):
+        raise Trouble("Stoa isn't on an ordinary partition here, so its drive can't be encrypted this way. " + INSTEAD)
+    if root.get("fstype") != "ext4":
+        raise Trouble(f"Stoa's drive uses the file system {root.get('fstype') or '?'}. Only ext4 can be encrypted without "
+                      "starting again. " + INSTEAD)
+    if not boot or not (block(boot).get("fstype") or "").startswith("ext"):
+        raise Trouble("Stoa's start-up files (/boot) aren't on a partition of their own, and they have to stay readable. " + INSTEAD)
+    if f"root=UUID={root.get('uuid')}" not in read("/proc/cmdline").split():
+        raise Trouble("This PC doesn't start Stoa in the usual way, so encrypting its drive could stop it from starting. " + INSTEAD)
+    for line in read("/proc/swaps").splitlines()[1:]:
+        if line.startswith("/dev/") and not line.startswith("/dev/zram"):
+            raise Trouble(f"This PC swaps memory to a partition of its own ({line.split()[0]}), which would stay readable. Turn "
+                          "that off first: remove its line from /etc/fstab, then restart.")
+    for k in kernels():
+        for module in ("dm-crypt", "dm-snapshot"):
+            if not glob.glob(f"/lib/modules/{k}/kernel/drivers/md/{module}.ko*"):
+                raise Trouble(f"The installed kernel {k} can't start from an encrypted drive. Install the waiting updates first.")
+    if on_battery():
+        raise Trouble("The PC is running on its battery. Plug it in first.")
+    size = int(root["size"])
+    fs = file_system(size)
+    if fs["free"] < 512 * MB:
+        raise Trouble("Stoa's drive is almost full. Make at least 500 MB of room first.")
+    images = [os.path.getsize(p) for p in glob.glob("/boot/initrd.img-*")]
+    changes = room_for_changes(fs)
+    need = SHIFT + changes + int(max(images, default=0) * 1.2) + 16 * MB
+    free = shutil.disk_usage("/boot").free
+    if free < need:
+        raise Trouble(f"There isn't enough room for it in /boot, where Stoa's start-up files are: it needs {-(-(need - free) // MB)} MB "
+                      "more. Installing the waiting updates and restarting usually removes old files there.")
+    return {"root": root, "boot": block(boot), "fs": fs, "size": size, "changes": changes}
+
+
+# ------------------------------------------------------------------ libcryptsetup
+
+class _Pbkdf(C.Structure):
+    _fields_ = [("type", C.c_char_p), ("hash", C.c_char_p), ("time_ms", C.c_uint32), ("iterations", C.c_uint32),
+                ("max_memory_kb", C.c_uint32), ("parallel_threads", C.c_uint32), ("flags", C.c_uint32)]
+
+
+class _Luks2(C.Structure):
+    _fields_ = [("pbkdf", C.POINTER(_Pbkdf)), ("integrity", C.c_char_p), ("integrity_params", C.c_void_p),
+                ("data_alignment", C.c_size_t), ("data_device", C.c_char_p), ("sector_size", C.c_uint32),
+                ("label", C.c_char_p), ("subsystem", C.c_char_p)]
+
+
+class _Reencrypt(C.Structure):
+    _fields_ = [("mode", C.c_int), ("direction", C.c_int), ("resilience", C.c_char_p), ("hash", C.c_char_p),
+                ("data_shift", C.c_uint64), ("max_hotzone_size", C.c_uint64), ("device_size", C.c_uint64),
+                ("luks2", C.POINTER(_Luks2)), ("flags", C.c_uint32)]
+
+
+ENCRYPT, BACKWARD, ANY_SLOT = 1, 1, -1
+INITIALIZE_ONLY, MOVE_FIRST_SEGMENT, RESUME_ONLY = 1, 2, 4
+NO_BENCHMARK = 2
+NOT_ENCRYPTING, CLEAN, CRASHED = 0, 1, 2
+_LOG = C.CFUNCTYPE(None, C.c_int, C.c_char_p, C.c_void_p)
+_STEP = C.CFUNCTYPE(C.c_int, C.c_uint64, C.c_uint64, C.c_void_p)
+
+
+class Crypt:
+    """One drive or header file, through the library that cryptsetup itself is made of."""
+
+    lib = None
+    said = []
+
+    def __init__(self, path):
+        if Crypt.lib is None:
+            Crypt.lib = C.CDLL("libcryptsetup.so.12")
+            Crypt._log = _LOG(lambda level, text, _: level == 1 and Crypt.said.append(text.decode(errors="replace").strip()))
+            Crypt.lib.crypt_set_log_callback(None, Crypt._log, None)
+        self.cd = C.c_void_p()
+        self.do("init", C.byref(self.cd), path.encode())
+
+    def do(self, what, *args):
+        Crypt.said.clear()
+        r = getattr(Crypt.lib, f"crypt_{what}")(*args)
+        if r < 0:
+            raise RuntimeError(f"{what}: {'; '.join(Crypt.said) or os.strerror(-r)}")
+        return r
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        Crypt.lib.crypt_free(self.cd)
+
+    def load(self):
+        self.do("load", self.cd, b"LUKS2", None)
+        return self
+
+    def encrypting(self):
+        """NOT_ENCRYPTING, CLEAN (it can go on) or CRASHED (it was cut off; opening the drive repairs that)."""
+        return Crypt.lib.crypt_reencrypt_status(self.cd, None)
+
+
+def make_header(where, size, password, recovery, sector):
+    """The header of a partition of this size, as 'cryptsetup reencrypt --encrypt --init-only' would make it.
+
+    The real partition is in use, so an empty file of the same size stands in for it: the header only depends on the size.
+    Returns (the encryption's UUID, where the first 16 MB of the partition have to go)."""
+    luks = str(uuid.uuid4())
+    stand_in = f"{RUN}/stand-in"
+    try:
+        with open(stand_in, "wb") as f:
+            f.truncate(size)
+        fd = os.open(where, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.ftruncate(fd, SHIFT)
+        os.close(fd)
+        secret = password.encode()
+        with Crypt(where) as c:
+            c.do("set_data_offset", c.cd, C.c_uint64(SHIFT // 512))
+            new = _Luks2(data_device=stand_in.encode(), sector_size=sector)
+            c.do("format", c.cd, b"LUKS2", b"aes", b"xts-plain64", luks.encode(), None, C.c_size_t(64), C.byref(new))
+            c.do("keyslot_add_by_volume_key", c.cd, 0, None, C.c_size_t(0), secret, C.c_size_t(len(secret)))
+            # A recovery key is long and random, so it needn't be slow to check as well.
+            quick = _Pbkdf(type=b"pbkdf2", hash=b"sha256", iterations=1000, flags=NO_BENCHMARK)
+            c.do("set_pbkdf_type", c.cd, C.byref(quick))
+            slots = []
+            for key in recovery:
+                slots.append(str(c.do("keyslot_add_by_volume_key", c.cd, ANY_SLOT, None, C.c_size_t(0), key.encode(),
+                                      C.c_size_t(len(key.encode())))))
+            note = json.dumps({"type": RECOVERY, "keyslots": slots}).encode()
+            c.do("token_json_set", c.cd, -1, note)
+            how = _Reencrypt(mode=ENCRYPT, direction=BACKWARD, resilience=b"datashift", hash=b"sha256", data_shift=SHIFT // 512,
+                             luks2=C.pointer(_Luks2(sector_size=sector)), flags=INITIALIZE_ONLY | MOVE_FIRST_SEGMENT)
+            c.do("reencrypt_init_by_passphrase", c.cd, None, secret, C.c_size_t(len(secret)), ANY_SLOT, 0, b"aes",
+                 b"xts-plain64", C.byref(how))
+        segments = header(where)["segments"].values()
+        moved = [s for s in segments if "backup-moved-segment" in s.get("flags", ())]
+        if len(moved) != 1 or int(moved[0]["size"]) != SHIFT or int(moved[0]["offset"]) != size - SHIFT:
+            raise RuntimeError("the header isn't laid out as expected")
+        fd = os.open(where, os.O_RDONLY)
+        os.fsync(fd)
+        os.close(fd)
+        return luks, int(moved[0]["offset"])
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(stand_in)
+
+
+def opens(dev, password):
+    """Which key slot this password opens (as the header calls it), or None."""
+    r = run("cryptsetup", "open", "--test-passphrase", "-v", "--type", "luks2", "--key-file", "-", dev, input=password, check=False)
+    m = re.search(r"slot (\d+) unlocked", r.stdout + r.stderr)
+    return m.group(1) if r.returncode == 0 and m else None
+
+
+# ------------------------------------------------------------------ the start-up image
+
+@contextlib.contextmanager
+def alone(says=lambda **kw: None):
+    """Two at once would spoil each other's start-up images: this program twice (the window, and the service when the PC starts), or
+    this program and an update. So one waits for the other."""
+    os.makedirs(RUN, mode=0o755, exist_ok=True)
+    with open(f"{RUN}/lock", "w") as ours, open("/var/lib/dpkg/lock-frontend", "w") as updates:
+        for f, lock, why in ((ours, fcntl.flock, "Stoa is still tidying up…"),
+                             (updates, fcntl.lockf, "Waiting until an update is installed…")):
+            try:
+                lock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                says(step=why)
+                lock(f, fcntl.LOCK_EX)
+        yield
+
+
+def for_each_kernel(step, begin=0, says=lambda **kw: None):
+    """Every kernel, while telling how far that is. begin: how much was done before (in percent)"""
+    all_of_them = kernels()
+    each = (100 - begin) / max(1, len(all_of_them))
+    for n, k in enumerate(all_of_them):
+        says(step=f"{step} ({n + 1} of {len(all_of_them)})…" if len(all_of_them) > 1 else f"{step}…",
+             progress=begin + each * n, next=begin + each * (n + 1))
+        yield k
+
+
+PACKED = {b"\x28\xb5\x2f\xfd": "zstd", b"\x1f\x8b": "gzip", b"\xfd7zXZ": "xz", b"\x02\x21\x4c\x18": "lz4", b"BZh": "bzip2"}
+
+
+def names_in(image):
+    """The files in a start-up image: plain cpio archives, one after the other, and mostly a packed one at the end. lsinitramfs lists them as
+    well, but starts a few programs for each file in the plain part: that takes an old PC a long time."""
+    names, unpack = set(), None
+    f = open(image, "rb")
+    try:
+        while head := f.read(4):
+            if head == b"\0\0\0\0":      # between two archives
+                continue
+            if head == b"0707":
+                head += f.read(106)
+                size, length = int(head[54:62], 16), int(head[94:102], 16)
+                name = f.read(length + (-(110 + length) % 4))[:length - 1]
+                names.add(name.decode(errors="replace"))
+                size += -size % 4
+                while size > 0 and (got := len(f.read(min(size, 1 << 20)))):
+                    size -= got
+                if size > 0:
+                    raise ValueError(f"{image}: the end is missing")
+                continue
+            head += f.read(4)
+            tool = next((t for magic, t in PACKED.items() if head.startswith(magic)), None)
+            if unpack or not tool:
+                raise ValueError(f"{image}: unknown contents")
+            f.seek(-len(head), 1)
+            os.lseek(f.fileno(), f.tell(), 0)
+            unpack = subprocess.Popen([tool, "-dc"], stdin=f, stdout=subprocess.PIPE)
+            f.close()
+            f = unpack.stdout
+    finally:
+        f.close()
+        if unpack and unpack.wait():
+            raise ValueError(f"{image}: can't be unpacked")
+    return names
+
+
+def start_up_images(wanted, **how):
+    """Make them again for every kernel; 'wanted' has to be in each of them."""
+    for k in for_each_kernel("Preparing Stoa's start-up", **how):
+        run("update-initramfs", "-u" if os.path.exists(f"/boot/initrd.img-{k}") else "-c", "-k", k)
+        image = f"/boot/initrd.img-{k}"
+        try:
+            names = names_in(image)
+        except (ValueError, OSError):       # packed in some other way
+            names = run("lsinitramfs", image).split()
+        if wanted not in names:
+            raise RuntimeError(f"{wanted} is missing in the start-up image of {k}")
+
+
+def with_crypt_tools():
+    """Start-up images get the tools for encrypted drives, even when nothing is encrypted yet."""
+    text = read(HOOK)
+    if not re.search(r"^CRYPTSETUP=y", text, re.M):
+        write(HOOK, text + ("" if not text or text.endswith("\n") else "\n") + "CRYPTSETUP=y\n", 0o644)
+        return True
+    return False
+
+
+def clear_boot():
+    """Overwritten first: these files hold the keys as the password protected them on the first day, and pieces of files."""
+    for path in glob.glob(f"{ON_BOOT}/*"):
+        with contextlib.suppress(OSError):
+            size = os.path.getsize(path)
+            with open(path, "r+b") as f:
+                while size > 0:
+                    size -= f.write(bytes(min(size, MB)))
+                f.flush()
+                os.fsync(f.fileno())
+    shutil.rmtree(ON_BOOT, ignore_errors=True)
+
+
+def take_back(**how):
+    """As if nothing had happened: for when the drive isn't encrypted."""
+    had = plan()
+    clear_boot()
+    shutil.rmtree(ETC, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        os.remove(KEY)
+    if had.get("HOOK") == "new":
+        write(HOOK, re.sub(r"^CRYPTSETUP=y\n", "", read(HOOK), flags=re.M), 0o644)
+    for k in for_each_kernel("Putting everything back", **how):
+        run("update-initramfs", "-u", "-k", k, check=False)
+
+
+@alone(out)
+def turn_on(request):
+    password, recovery = request.get("password") or "", request.get("recovery") or []
+    if not password or not recovery:
+        raise Trouble("A password and a recovery key are needed.")
+    if plan():
+        raise Trouble("It's ready already. Restart the PC to start encrypting.")
+    drive = look()
+    root, fs, size = drive["root"], drive["fs"], drive["size"]
+    os.makedirs(RUN, mode=0o755, exist_ok=True)
+    shutil.rmtree(ON_BOOT, ignore_errors=True)
+    os.makedirs(ON_BOOT, mode=0o700)
+    try:
+        out(step="Making the keys…", progress=0, next=10)
+        run("modprobe", "-a", "dm-crypt", "algif_skcipher", check=False)
+        sector = 4096 if size % 4096 == 0 and fs["block"] >= 4096 else 512
+        luks, move_to = make_header(f"{ON_BOOT}/header.img", size, password, recovery, sector)
+        for key in (password, *recovery):
+            if opens(f"{ON_BOOT}/header.img", key) is None:
+                raise RuntimeError("a key doesn't open the new header")
+        text = "".join(f"{k}={v}\n" for k, v in {
+            "PARTUUID": root["partuuid"], "SIZE": size, "FS_UUID": root["uuid"], "FS_BLOCKS": (size - 2 * SHIFT) // fs["block"],
+            "LUKS_UUID": luks, "NAME": name_for(luks), "MOVE_TO": move_to, "SHIFT_MB": SHIFT // MB,
+            "CHANGES_MB": -(-drive["changes"] // MB), "BOOT_UUID": drive["boot"]["uuid"], "BOOT_TYPE": drive["boot"]["fstype"],
+            "MADE": read("/proc/sys/kernel/random/boot_id").strip(),
+            "HOOK": "new" if with_crypt_tools() else "was-there"}.items())
+        write(PLAN, text, 0o644)
+        start_up_images("stoa-encrypt/plan", begin=10, says=out)
+        write(f"{ON_BOOT}/state", "ready\n")
+        os.sync()
+        outcome("restart")
+    except BaseException:
+        take_back(says=out)
+        raise
+    out(done=True)
+
+
+@alone(out)
+def not_now():
+    if encrypted_root()[0]:
+        raise Trouble("The drive is being encrypted already.")
+    take_back(says=out)
+    outcome("off")
+    out(done=True)
+
+
+# ------------------------------------------------------------------ encrypting
+
+class Encrypting:
+    """Encrypts the drive that's in use. Nothing here may wait for that drive, or the two would wait for each other."""
+
+    def __init__(self, dev, name):
+        self.dev, self.name = dev, name
+        self.stop = False
+        self.began, self.told, self.last, self.start = time.monotonic(), 0, None, None
+        self.pressure = None
+        signal.signal(signal.SIGTERM, self._asked_to_stop)
+        signal.signal(signal.SIGINT, self._asked_to_stop)
+        self.step = _STEP(self._step)
+
+    def _asked_to_stop(self, *_):
+        self.stop = True
+
+    def _stay_in_memory(self):
+        """Reading this program's own code from a part of the drive that's being moved would block for ever."""
+        libc = C.CDLL("libc.so.6", use_errno=True)
+        if libc.mlockall(1 | 2):        # everything now, and everything that's added later
+            raise RuntimeError(f"mlockall: {os.strerror(C.get_errno())}")
+        libc.prctl(57, 1, 0, 0, 0)      # PR_SET_IO_FLUSHER: getting memory mustn't wait for this drive either
+        with contextlib.suppress(OSError):
+            self.pressure = os.open("/sys/fs/cgroup/user.slice/io.pressure", os.O_RDONLY)
+        self.progress = os.open(PROGRESS, os.O_WRONLY | os.O_CREAT, 0o644)
+
+    def _others_wait(self):
+        """How much (0-100) of the last 10 seconds the person's programs had to wait for a drive."""
+        if self.pressure is None:
+            return 0
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            return float(re.search(rb"some avg10=([\d.]+)", os.pread(self.pressure, 200, 0)).group(1))
+        return 0
+
+    def _step(self, size, offset, _):
+        now = time.monotonic()
+        if self.start is None:
+            self.start = (now, offset)
+        took, self.last = now - (self.last or now), now
+        if now - self.told > 2 or offset >= size:
+            self.told = now
+            seconds, done = now - self.start[0], offset - self.start[1]
+            left = int((size - offset) * seconds / done) if seconds > 20 and done > 0 else None
+            text = json.dumps({"done": offset, "size": size, "left": left}).encode().ljust(120) + b"\n"
+            os.pwrite(self.progress, text, 0)
+        if not self.stop and offset < size:
+            # Let the others through: a little always, and far more when they're waiting.
+            busy = self._others_wait()
+            time.sleep(min(took * (0.1 if busy < 5 else 1 if busy < 20 else 3), 2))
+            self.last = time.monotonic()
+        return 1 if self.stop else 0
+
+    def go(self, password):
+        """True when the whole drive is encrypted, False when it was asked to stop."""
+        secret = password.encode()
+        with Crypt(self.dev) as c:
+            c.load()
+            state = c.encrypting()
+            if state == NOT_ENCRYPTING:
+                return True
+            if state != CLEAN:
+                raise RuntimeError(f"the drive needs a repair first (state {state})")
+            how = _Reencrypt(flags=RESUME_ONLY)
+            c.do("reencrypt_init_by_passphrase", c.cd, self.name.encode(), secret, C.c_size_t(len(secret)), ANY_SLOT, ANY_SLOT,
+                 None, None, C.byref(how))
+            self._stay_in_memory()
+            c.do("reencrypt_run", c.cd, self.step, None)
+            return c.encrypting() == NOT_ENCRYPTING
+
+
+def settle(p):
+    """The first time that Stoa runs from the encrypted drive: what every later start needs."""
+    lines = [line for line in read(CRYPTTAB).splitlines(True) if line.split()[:1] != [p["NAME"]]]
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    write(CRYPTTAB, "".join(lines) + f"{p['NAME']}  UUID={p['LUKS_UUID']}  none  luks,discard,initramfs\n", 0o644)
+    clear_boot()
+    if os.path.exists(f"{ON_BOOT}/state"):
+        raise Trouble("/boot can't be written, so encrypting waits.")    # the next start reads it, and it must be right
+    run("update-grub", check=False)      # its menu mustn't look for pictures and fonts on the encrypted drive
+
+
+def finish():
+    """Everything is encrypted: from now on this is an ordinary encrypted Stoa. Until the start-up images are made, the ones
+    from before open the drive too, so this can be cut off as well."""
+    if os.path.exists(PLAN):
+        os.replace(PLAN, DONE)
+    for path in (KEY, PROGRESS):
+        with contextlib.suppress(OSError):
+            os.remove(path)
+    start_up_images("cryptroot/crypttab")
+    shutil.rmtree(ETC, ignore_errors=True)
+    outcome("on")
+    tell("This PC's drive is encrypted", "From now on nobody can read your files without the password or the recovery key.")
+
+
+def tell(title, text):
+    """A notification for everyone who's signed in."""
+    for bus in glob.glob("/run/user/[1-9]*/bus"):
+        uid = int(bus.split("/")[3])
+        with contextlib.suppress(OSError, KeyError, subprocess.SubprocessError):
+            who = pwd.getpwuid(uid)
+            subprocess.run(["setpriv", f"--reuid={uid}", f"--regid={who.pw_gid}", "--init-groups", "notify-send", "-a", "Stoa Protect",
+                            "-i", "security-high", title, text], timeout=10, capture_output=True,
+                           env={**ENV, "HOME": who.pw_dir, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus}"})
+
+
+def after_the_start():
+    """Deal with what this start of the PC did. True when Stoa runs from the encrypted drive now, and the rest is to be encrypted."""
+    p = plan()
+    if not p:
+        if os.path.exists(DONE):
+            finish()
+        return False
+    if encrypted_root()[1] == p["NAME"]:
+        os.chmod(RUN, 0o755)
+        if os.path.exists(ON_BOOT) or p["NAME"] not in read(CRYPTTAB):
+            settle(p)
+            outcome("encrypting")
+        return True
+    how = boot_state()
+    if how == "ready" and p["MADE"] == read("/proc/sys/kernel/random/boot_id").strip():
+        return False                     # not restarted yet
+    outcome("off", why="declined" if how == "declined" else "failed", detail=(how + "\n" + read(f"{RUN}/log")[-3000:]).strip())
+    take_back()
+    if not os.path.exists(f"{ON_BOOT}/state"):      # (if /boot can't be written, the next start still goes by what's there)
+        run("resize2fs", mounted("/"), check=False)     # the last 32 MB, if the file system had been made smaller already
+    return False
+
+
+def service():
+    with alone():
+        if not after_the_start():
+            return
+    dev, name = encrypted_root()
+    with Crypt(dev) as c:
+        done = c.load().encrypting() == NOT_ENCRYPTING
+    if not done:
+        password = read(KEY)
+        if not password:
+            return                       # the person is asked for it: 'go-on'
+        while time.clock_gettime(time.CLOCK_BOOTTIME) < 60:
+            time.sleep(1)                # let the desktop start first
+        done = Encrypting(dev, name).go(password)
+    if done:
+        # A fresh process: this one mustn't be stuck in memory while it makes start-up images.
+        os.execv(sys.executable, [sys.executable, "-I", os.path.realpath(__file__), "finish"])
+
+
+# ------------------------------------------------------------------ passwords and keys
+
+def slots(dev):
+    """The key slots of: the password (and any others without a note), the recovery key; and the recovery key's notes."""
+    meta = header(dev)
+    notes = meta.get("tokens", {})
+    mine = {n: t for n, t in notes.items() if t.get("type") == RECOVERY}
+    noted = {s for t in notes.values() for s in t.get("keyslots", ())}
+    return ([s for s in meta["keyslots"] if s not in noted], [s for t in mine.values() for s in t.get("keyslots", ())], list(mine))
+
+
+def whole_root():
+    dev, _name = encrypted_root()
+    if not dev:
+        raise Trouble("This drive isn't encrypted.")
+    if plan():
+        raise Trouble("The drive is still being encrypted. Passwords and keys can be changed once that's finished.")
+    return dev
+
+
+def another_password(request):
+    dev, new = whole_root(), request.get("new") or ""
+    if not new:
+        raise Trouble("Type the new password.")
+    slot = opens(dev, request.get("password") or "")
+    if slot is None:
+        raise Trouble("That isn't the drive's password.")
+    passwords, recovery, _notes = slots(dev)
+    old = [slot]
+    if slot in recovery:                 # the password is forgotten: replace it, unless it isn't clear which one that is
+        old = passwords if len(passwords) == 1 else []
+    add_key(dev, request["password"], new, quick=False)
+    for s in old:
+        run("cryptsetup", "luksKillSlot", "-q", "--key-file", "-", dev, s, input=new)
+    out(done=True)
+
+
+def another_recovery_key(request):
+    dev, password = whole_root(), request.get("password") or ""
+    if opens(dev, password) is None:
+        raise Trouble("That isn't the drive's password.")
+    _passwords, old, notes = slots(dev)
+    add_recovery(dev, password, request["recovery"])
+    for s in old:
+        run("cryptsetup", "luksKillSlot", "-q", "--key-file", "-", dev, s, input=request["recovery"][0])
+    for n in notes:
+        run("cryptsetup", "token", "remove", "--token-id", n, dev)
+    out(done=True)
+
+
+def go_on(request):
+    dev, name = encrypted_root()
+    if not dev or not plan():
+        raise Trouble("Nothing is waiting for a password.")
+    password = request.get("password") or ""
+    if opens(dev, password) is None:
+        raise Trouble("That isn't the drive's password.")
+    os.makedirs(RUN, mode=0o755, exist_ok=True)
+    write(KEY, password)
+    run("systemctl", "restart", "--no-block", "stoa-encrypt.service")
+    out(done=True)
+
+
+def status():
+    """{"state": off|restart|encrypting|password|on, …}. Nothing secret, and no rights needed.
+    off: why it isn't on although it was wanted ("why"), why it can't be ("cannot"), and how big the drive is."""
+    p, name = plan(), os.path.basename(mounted("/"))
+    ended = {}
+    with contextlib.suppress(ValueError):
+        ended = json.loads(read(OUTCOME) or "{}")
+    if p and name == p["NAME"]:
+        now = {}
+        with contextlib.suppress(ValueError):
+            now = json.loads(read(PROGRESS) or "{}")
+        active = run("systemctl", "is-active", "stoa-encrypt.service", check=False).stdout.strip()
+        return {"state": "encrypting" if active in ("active", "activating", "deactivating") else "password", **now}
+    if p:
+        return {"state": "restart"}
+    if name and block(mounted("/")).get("type") == "crypt":
+        return {**ended, "state": "on"}
+    st = {**{k: v for k, v in ended.items() if k in ("why", "detail", "when")}, "state": "off"}
+    try:
+        drive = look()
+        st.update(size=drive["size"], spins=bool(drive["root"]["rota"]))
+    except Trouble as e:
+        st["cannot"] = str(e)
+    return st
+
+
+def main():
+    op = sys.argv[1] if len(sys.argv) == 2 else ""
+    if op == "status":
+        print(json.dumps(status()))
+        return
+    if os.geteuid() != 0:
+        sys.exit("encrypt must run as root")
+    jobs = {"turn-on": turn_on, "go-on": go_on, "password": another_password, "recovery": another_recovery_key}
+    try:
+        if op in jobs:
+            jobs[op](json.loads(sys.stdin.readline()))
+        elif op == "not-now":
+            not_now()
+        elif op == "run":
+            service()
+        elif op == "finish":
+            with alone():
+                finish()
+        else:
+            sys.exit(__doc__)
+    except Trouble as e:
+        out(error=str(e))
+        sys.exit(5)
+    except (RuntimeError, OSError) as e:
+        if op in ("run", "finish"):
+            raise
+        out(error="That didn't work. Nothing on the drive was changed.", detail=str(e))
+        sys.exit(5)
+
+
+if __name__ == "__main__":
+    main()

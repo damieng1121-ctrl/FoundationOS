@@ -57,7 +57,9 @@ def main():
     elif op == "tpm-enroll":
         dev = root_luks_device()
         if not dev:
-            sys.exit("This system drive isn't encrypted. Encryption is chosen when Stoa is installed.")
+            sys.exit("This system drive isn't encrypted. Turn that on first, in Drive encryption.")
+        if os.path.exists("/etc/stoa/encrypt"):
+            sys.exit("The drive is still being encrypted. Try again when that's finished.")
         if not os.path.exists("/dev/tpmrm0"):
             sys.exit("No TPM chip was found. Turn on TPM (or fTPM/PTT) in the firmware (BIOS) settings.")
         password = sys.stdin.read().rstrip("\n")

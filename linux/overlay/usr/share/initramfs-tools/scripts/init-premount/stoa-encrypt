@@ -1,0 +1,265 @@
+#!/bin/sh
+# Gets Stoa's drive ready for encrypting at the first start, and opens it at every start until all of it is encrypted.
+# It's part of /usr/lib/stoa/encrypt, which explains the whole story.
+#
+# Nothing on the drive changes before the password has been typed, and a power cut does no harm: every step can be done
+# again. The last one that was finished is in the file 'state' on /boot:
+#   ready      nothing has changed
+#   room       all changes that make the file system 32 MB smaller are in the file 'changes', but not on the drive yet
+#   smaller    the file system is smaller; the drive still starts as before
+#   header     the first 16 MB are in their new place too, and the header is being written over them
+#   encrypted  the drive only opens with its password. Stoa encrypts the rest while the PC is used.
+# or, when it goes no further: declined, failed.
+
+PREREQ="plymouth"
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+    prereqs) prereqs; exit 0 ;;
+esac
+
+HERE=/stoa-encrypt
+[ -f $HERE/plan ] || exit 0
+. /scripts/functions
+. $HERE/plan
+
+RUN=/run/stoa-encrypt
+LOG=$RUN/log
+BOOT=$HERE/boot
+ON_BOOT=$BOOT/stoa-encrypt
+TRY=stoa-encrypt-try
+mkdir -p $RUN
+exec 2>>$LOG
+
+note() { echo "$(cut -d' ' -f1 /proc/uptime) $*" >>$LOG; }
+
+# Is Stoa's start-up screen there? If it should be, but has crashed, the screen stays black. Going to another console and back
+# makes it an ordinary one again, for plain text.
+SCREEN=$(grep -ow splash /proc/cmdline)
+screen() {
+    plymouth --ping 2>/dev/null && SCREEN=yes && return
+    [ -z "$SCREEN" ] || { note "the start-up screen is gone"; chvt 2; chvt 1; clear >/dev/console; }
+    SCREEN=
+    return 1
+}
+
+say() {
+    note "$1"
+    if screen; then
+        plymouth display-message --text="$1"    # (nothing clears the one before; 'hide-message' doesn't)
+    elif [ -n "$1" ]; then
+        echo "$1" >/dev/console
+    fi
+}
+
+state() { cat $ON_BOOT/state 2>/dev/null; }
+
+# Nothing may go on before this has worked: the next start relies on it.
+now() {
+    note "state: $1"
+    echo "$1" >$ON_BOOT/state.new && sync && mv $ON_BOOT/state.new $ON_BOOT/state && sync && [ "$(state)" = "$1" ] && return
+    note "/boot can't be written"
+    return 1
+}
+
+leave() {
+    say ""
+    umount $BOOT 2>/dev/null
+    exit 0
+}
+
+# The start goes on as if nothing had been planned. Stoa tells the person why, and tidies up.
+give_up() {
+    note "giving up: $2"
+    now "$1"
+    leave
+}
+
+# Going on would do harm: the drive is in between, and only the next start can sort that out.
+stuck() {
+    say "The drive can't be written. Turn the PC off and on again."
+    while :; do sleep 3600; done
+}
+
+# ------------------------------------------------------------------ the password
+
+fits() { printf %s "$1" | cryptsetup open --test-passphrase --type luks2 --key-file - "$2" >>$LOG; }
+
+keep_password() { (umask 077; printf %s "$1" >$RUN/key); }
+
+# ask_for HEADER QUESTION [maybe]: ask until it's right. With 'maybe' the person may also leave it: with Enter alone, or
+# after three wrong ones.
+ask_for() {
+    tries=0
+    question=$2
+    while :; do
+        screen
+        was=$SCREEN
+        password=$(/lib/cryptsetup/askpass "$question" 2>/dev/console) || sleep 1
+        if [ -z "$password" ]; then
+            # Enter alone. Or did the start-up screen crash, with the question on it? Then it's asked again, as plain text.
+            [ -n "$was" ] && ! screen || [ -z "$3" ] || return 1
+        else
+            say "One moment…"
+            if fits "$password" "$1"; then
+                return 0
+            fi
+            tries=$((tries + 1))
+            [ -z "$3" ] || [ $tries -lt 3 ] || return 1
+            say "That isn't the password. Please try again."
+        fi
+    done
+}
+
+# ------------------------------------------------------------------ the steps
+
+# read_16_at BYTES: 16 MB from there, straight from the drive
+read_16_at() { $HERE/dd if="$DEV" bs=1M count="$SHIFT_MB" iflag=fullblock,direct,skip_bytes skip="$1"; }
+look_back() { read_16_at "$1" | $HERE/cmp -s - "$2"; }
+
+# A file with the changes, as a block device.
+changes() {
+    LOOP=$(losetup -f) && losetup "$LOOP" $ON_BOOT/changes
+}
+
+# Check the file system and make it smaller, on a snapshot: every change goes to a file on /boot, none to the drive.
+make_room() {
+    say "Checking the drive. Please leave the PC on…"
+    rm -f $ON_BOOT/changes
+    $HERE/dd if=/dev/zero of=$ON_BOOT/changes bs=1M count="$CHANGES_MB" conv=fsync && changes || return 1
+    echo "0 $SECTORS snapshot $DEV $LOOP P 8" | dmsetup create $TRY || return 1
+    exec 9</dev/mapper/$TRY             # keeps what was read in memory, for the second check
+    e2fsck -f -p /dev/mapper/$TRY >>$LOG
+    if [ $? -lt 4 ]; then
+        say "Making room on the drive. Please leave the PC on…"
+        # (-f: the clock may be wrong, and resize2fs would then not believe that the check was done)
+        resize2fs -f /dev/mapper/$TRY "$FS_BLOCKS" >>$LOG && e2fsck -f -n /dev/mapper/$TRY >>$LOG
+        room=$?
+    else
+        room=1
+    fi
+    exec 9<&-
+    sync
+    dmsetup status $TRY >>$LOG
+    dmsetup status $TRY | grep -q " [0-9]*/[0-9]* " || room=1    # (it says "Invalid" when the file was too small)
+    dmsetup remove $TRY && losetup -d "$LOOP" || room=1
+    sync
+    return $room
+}
+
+# Put the changes on the drive. After a power cut it goes on where it was.
+use_changes() {
+    say "Getting the drive ready. Please leave the PC on…"
+    changes || return 1
+    echo "0 $SECTORS snapshot-merge $DEV $LOOP P 8" | dmsetup create $TRY || return 1
+    while :; do
+        set -- $(dmsetup status $TRY)    # 0 SECTORS snapshot-merge USED/ALL METADATA
+        case "$4" in
+            */*) [ "${4%/*}" -gt "$5" ] || break ;;
+            *) note "$*"; return 1 ;;
+        esac
+        sleep 1
+    done
+    dmsetup remove $TRY && losetup -d "$LOOP"
+    sync
+}
+
+move_start() {
+    read_16_at 0 >$HERE/first && [ "$(stat -c %s $HERE/first)" = $((SHIFT_MB * 1048576)) ] &&
+        $HERE/dd if=$HERE/first of="$DEV" bs=1M oflag=seek_bytes seek="$MOVE_TO" conv=notrunc,fsync && look_back "$MOVE_TO" $HERE/first
+    moved=$?
+    rm -f $HERE/first
+    return $moved
+}
+
+write_header() {
+    $HERE/dd if=$ON_BOOT/header.img of="$DEV" bs=1M conv=notrunc,fsync && look_back 0 $ON_BOOT/header.img
+}
+
+put_start_back() {
+    read_16_at "$MOVE_TO" >$HERE/first && [ "$(stat -c %s $HERE/first)" = $((SHIFT_MB * 1048576)) ] &&
+        $HERE/dd if=$HERE/first of="$DEV" bs=1M conv=notrunc,fsync && look_back 0 $HERE/first
+    back=$?
+    rm -f $HERE/first
+    return $back
+}
+
+# How often a header was changed. Encrypting changes it all the time.
+epoch() { cryptsetup luksDump "$1" 2>/dev/null | sed -n 's/^Epoch:[^0-9]*//p'; }
+
+open_drive() {
+    printf %s "$password" | cryptsetup open --type luks2 --key-file - "$DEV" "$NAME" >>$LOG &&
+        udevadm settle --timeout=20 && [ "$(blkid -o value -s UUID "/dev/mapper/$NAME")" = "$FS_UUID" ]
+}
+
+# ------------------------------------------------------------------ which drive, and how far is it?
+
+n=0
+until DEV=$(resolve_device "PARTUUID=$PARTUUID") && [ -b "$DEV" ] && B=$(resolve_device "UUID=$BOOT_UUID") && [ -b "$B" ]; do
+    n=$((n + 1))
+    [ $n -lt 60 ] || exit 0
+    sleep 1
+done
+SECTORS=$((SIZE / 512))
+modprobe -a dm_mod dm_crypt dm_snapshot algif_skcipher loop 2>/dev/null
+mkdir -p $BOOT
+mount -t "$BOOT_TYPE" -o rw,noatime "$B" $BOOT || note "/boot can't be opened"
+note "$DEV, state: $(state)"
+
+encrypted=
+if [ "$(cryptsetup luksUUID "$DEV" 2>/dev/null)" = "$LUKS_UUID" ]; then
+    # With 'header' the header may be half written, unless encrypting has gone on since (and /boot missed that).
+    [ "$(state)" = header ] && [ "$(epoch "$DEV")" -le "$(epoch $ON_BOOT/header.img)" ] || encrypted=1
+fi
+if [ "$encrypted" ]; then
+    # It's an encrypted drive already: open it, until Stoa's ordinary start can do that.
+    ask_for "$DEV" "Password to unlock Stoa"
+    until open_drive; do
+        note "it doesn't open"
+        say "The drive doesn't open. Turn the PC off and on again."
+        sleep 30
+    done
+    keep_password "$password"
+    leave
+fi
+
+[ "$(blockdev --getsize64 "$DEV")" = "$SIZE" ] || give_up "failed" "the partition has another size now"
+case "$(state)" in
+    ready | smaller | header) ;;
+    room)
+        # Half of the changes may be on the drive, so this comes first, whatever the person wants to do next.
+        # (Stoa mustn't be used before this has been written down: the next start would put the same changes over it.)
+        use_changes && now smaller || stuck ;;
+    *) leave ;;
+esac
+
+if ! ask_for $ON_BOOT/header.img "Your new password, to start encrypting (or only press Enter: not now)" maybe; then
+    say "Starting without encrypting…"
+    [ "$(state)" != header ] || put_start_back || stuck
+    give_up declined "the password wasn't typed"
+fi
+
+if [ "$(state)" = ready ]; then
+    if ! make_room; then
+        dmsetup remove $TRY 2>/dev/null
+        give_up "failed" "the file system can't be made smaller"
+    fi
+    now room || give_up "failed" "/boot can't be written"
+    use_changes && now smaller || stuck
+fi
+# It holds pieces of the person's files, and /boot isn't encrypted.
+[ ! -f $ON_BOOT/changes ] || $HERE/dd if=/dev/zero of=$ON_BOOT/changes bs=1M count="$CHANGES_MB" conv=notrunc,fsync
+rm -f $ON_BOOT/changes
+
+say "Getting the drive ready. Please leave the PC on…"
+if [ "$(state)" = smaller ]; then
+    move_start && now header || give_up "failed" "the start of the drive can't be moved"
+fi
+if write_header && open_drive; then
+    now encrypted
+    keep_password "$password"
+else
+    cryptsetup close "$NAME" 2>/dev/null
+    put_start_back || stuck
+    give_up "failed" "the encrypted drive doesn't open"
+fi
+leave

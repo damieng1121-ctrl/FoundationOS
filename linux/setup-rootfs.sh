@@ -90,7 +90,7 @@ update-locale LANG=en_US.UTF-8
 # --- Services
 ln -sf /usr/lib/systemd/system/lightdm.service /etc/systemd/system/display-manager.service
 systemctl set-default graphical.target
-systemctl enable NetworkManager.service stoa-refresh.timer stoa-select-session.service
+systemctl enable NetworkManager.service stoa-refresh.timer stoa-select-session.service stoa-encrypt.service
 systemctl disable systemd-networkd.service systemd-networkd-wait-online.service 2>/dev/null || true
 mkdir -p /etc/NetworkManager/conf.d
 printf '[keyfile]\nunmanaged-devices=none\n' > /etc/NetworkManager/conf.d/10-stoa.conf
