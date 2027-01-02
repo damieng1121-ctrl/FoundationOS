@@ -13,11 +13,15 @@ import urllib.request
 
 import yaml
 
+sys.path.insert(0, "/usr/lib/stoa")
+import osupdate  # noqa: E402
+
 CATALOG = "/usr/share/stoa/catalog.yaml"
 PKG_RE = re.compile(r"^[a-z0-9][a-z0-9.+\-]*(:[a-z0-9]+)?$")
 ENV = {**os.environ, "DEBIAN_FRONTEND": "noninteractive", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
 APT = ["apt-get", "-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold",
        "-o", "DPkg::Lock::Timeout=300"]   # wait while something else is installing, rather than fail
+FINISH = ["dpkg", "--force-confdef", "--force-confold", "--configure", "-a"]
 # Packages that this version makes use of and older installations don't have. They aren't dependencies of stoa-desktop,
 # because an update must never fail just because one of them can't be downloaded at that moment.
 EXTRAS = ["gir1.2-vte-2.91",   # draws the text in stoa-terminal, which opens foot without it
@@ -482,7 +486,7 @@ def umount_ro(uuids):
             os.rmdir(mp)
 
 
-def kernel_update(osupdate):
+def kernel_update():
     """Security updates for the Stoa kernel: install the published kernel (verified), keep two, ask for a restart."""
     try:
         k = osupdate.fetch_kernel(30)
@@ -525,12 +529,10 @@ def kernel_update(osupdate):
 
 def os_update(only_if_auto=False):
     """Install the newest Stoa feature update from Stoa's update address (never from a path or URL given here)."""
-    sys.path.insert(0, "/usr/lib/stoa")
-    import osupdate
     if only_if_auto and not osupdate.auto_enabled():
         # New features wait to be asked for, but kernel security fixes always install by themselves.
         os.makedirs("/var/cache/stoa", exist_ok=True)
-        kernel_update(osupdate)
+        kernel_update()
         return
     try:
         m = osupdate.fetch_manifest(30)
@@ -539,7 +541,7 @@ def os_update(only_if_auto=False):
     except (OSError, ValueError) as e:
         sys.exit(f"Couldn't reach Stoa's update service: {e}")
     os.makedirs("/var/cache/stoa", exist_ok=True)
-    kernel_update(osupdate)
+    kernel_update()
     if not osupdate.newer(m["version"], osupdate.installed_version()):
         print(f"Stoa is up to date ({osupdate.installed_version()}).")
         return
@@ -638,6 +640,8 @@ def main():
     op, args = sys.argv[1], sys.argv[2:]
     if op in LONG and "--chroot" not in args:
         on_its_own()
+        if op != "repair" and osupdate.cut_off():
+            subprocess.run(FINISH, env=ENV)
     if op == "repo-add":
         repo_add(args[0])
     elif op == "apt-install":
@@ -691,7 +695,7 @@ def main():
         for f in os.listdir("/var/crash") if os.path.isdir("/var/crash") else []:
             os.remove(os.path.join("/var/crash", f))
     elif op == "repair":  # Stoa Doctor: finish an interrupted install or update
-        sh(["dpkg", "--configure", "-a"])
+        sh(FINISH)
         sh(APT + ["install", "-f"])
     elif op == "restart-service" and args:  # Stoa Doctor: restart failed system services
         for unit in args:

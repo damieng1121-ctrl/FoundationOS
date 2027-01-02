@@ -71,10 +71,11 @@ def check_disk():
 
 
 def check_packages():
-    if not shutil.which("dpkg") or _run("pgrep", "-x", "dpkg|apt-get|apt|unattended-upgr")[0] == 0:   # still installing
+    import osupdate
+    if not shutil.which("dpkg") or osupdate.installing():
         return None
     rc, out, _ = _run("dpkg", "--audit")
-    if out.strip() or os.path.exists("/var/lib/dpkg/updates") and os.listdir("/var/lib/dpkg/updates"):
+    if out.strip() or osupdate.cut_off():
         return Issue("packages", "An update was interrupted",
                      "Some software didn't finish installing or updating (perhaps the PC turned off mid-update). "
                      "Until it's finished, installing and updating apps can fail.", "problem", "Finish it now",

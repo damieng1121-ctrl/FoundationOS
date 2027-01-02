@@ -6,6 +6,7 @@ notification say when new features are ready, and installing is one click (or au
 
 The address is in /etc/stoa/update.conf (UPDATE_URL=...), so a company or school can point PCs at its own copy.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ WHATS_NEW = "/usr/share/stoa/whats-new.txt"
 # installs) the published SHA-256 is the only check.
 PUBKEY = "/usr/share/stoa/update-key.pem"
 CACHE_TTL = 6 * 3600
+DPKG = "/var/lib/dpkg"
 
 
 def update_url():
@@ -46,6 +48,23 @@ def installed_version():
 def newer(a, b):
     """Is version a newer than b? (Debian version rules, e.g. 0.3.0+212 > 0.3.0+198)"""
     return subprocess.run(["dpkg", "--compare-versions", a, "gt", b]).returncode == 0
+
+
+def installing():
+    """Is something being installed or removed right now? Whatever does that holds the package system's lock. (Looking for the
+    programs themselves doesn't work: Ubuntu keeps one of them, unattended-upgrade-shutdown, running all the time.)"""
+    with contextlib.suppress(OSError):
+        locks = {os.stat(os.path.join(DPKG, n)).st_ino for n in ("lock", "lock-frontend") if os.path.exists(os.path.join(DPKG, n))}
+        with open("/proc/locks") as f:
+            return any(int(ln.split()[-3].rpartition(":")[2]) in locks for ln in f if "->" not in ln)
+    return False
+
+
+def cut_off():
+    """Did an installation stop halfway, for example because the PC went off? apt refuses everything else until it's finished."""
+    with contextlib.suppress(OSError):
+        return any(n.isdigit() for n in os.listdir(os.path.join(DPKG, "updates"))) and not installing()
+    return False
 
 
 class SignatureError(ValueError):

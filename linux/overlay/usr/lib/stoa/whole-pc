@@ -33,6 +33,7 @@ import drives  # noqa: E402
 import newdrive  # noqa: E402
 from backup import Problem  # noqa: E402
 from newdrive import NewDrive, Stopped, Trouble, lsblk, out, table, walk  # noqa: E402
+from osupdate import installing  # noqa: E402
 
 CACHE = "/var/cache/stoa-backup"
 FACTS = "var/lib/stoa/whole-pc.json"   # about the PC, for when it's put back. It's in the backup itself
@@ -133,15 +134,6 @@ def describe(places):
     with open("/" + FACTS, "w") as f:
         json.dump(facts, f, indent=1)
     return facts
-
-
-def installing():
-    """Is something being installed or removed right now?"""
-    with contextlib.suppress(OSError):
-        locks = {os.stat(os.path.join(DPKG, n)).st_ino for n in ("lock", "lock-frontend") if os.path.exists(os.path.join(DPKG, n))}
-        with open("/proc/locks") as f:
-            return any(int(ln.split()[-3].rpartition(":")[2]) in locks for ln in f if "->" not in ln)
-    return False
 
 
 def wait_for_installs(minutes=15):

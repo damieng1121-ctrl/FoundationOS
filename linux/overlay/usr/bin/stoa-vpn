@@ -313,7 +313,7 @@ def window():
         def ready(self, made, mine):
             """made: what the other devices need"""
             self.form = {}
-            self.page("Your VPN is ready")
+            self.page("Your VPN is ready" if mine else f"Now set up {made[0][0]}")
             if not made:
                 self.put(text("It's in Quick Settings too, next to the clock."))
             for d, conf, png in made:

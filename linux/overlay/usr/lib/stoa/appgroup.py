@@ -66,17 +66,13 @@ class Groups:
     def __init__(self):
         from gi.repository import Gio, GLib
         self.Gio, self.GLib = Gio, GLib
-        self.bus = None
         self.front = []      # the groups that have the bigger share
         self.names = ()      # of the app in front
         self.timer = 0
-        Gio.bus_get(Gio.BusType.SESSION, None, self._connected)
-
-    def _connected(self, _source, result):
         try:
-            self.bus = self.Gio.bus_get_finish(result)
-        except self.GLib.Error:
-            pass
+            self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except GLib.Error:
+            self.bus = None
 
     def _call(self, method, args, then=None):
         def answered(bus, result):
@@ -118,6 +114,8 @@ class Groups:
         self.timer = 0
         V, names = self.GLib.Variant, self.names
         patterns = [f"app-{by}-{escape(n)}-*.scope" for n in names for by in ("stoa", "flatpak")]
+        if "stoa-terminal" in names:
+            patterns.append("vte-spawn-*.scope")   # what runs in it: each tab has a group of its own
 
         def found(r):
             now = [u[0] for u in r.unpack()[0]]

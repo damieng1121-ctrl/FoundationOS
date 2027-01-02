@@ -456,6 +456,8 @@ Manifest fields: `id`, `name`, `version`, `type` (`windows` | `native` | `webapp
 ## Updates
 
 - Security updates install automatically in the background (unattended-upgrades).
+- An update goes on when you sign out or close its window. If the PC goes off in the middle of one, Stoa finishes it by
+  itself after the next start (`stoa-finish-update.service`); Health says so when that didn't work.
 - A timer refreshes update information twice a day; the bar shows **⬆ N** when updates are waiting.
   Click it (or run `stoa update`) to install everything: OS packages, vendor apps (Chrome, Edge...),
   Flatpaks and `.fpkg` packages.

@@ -1,0 +1,11 @@
+[Unit]
+Description=Finish an update that was cut off, for example because the PC went off
+# dpkg's notes about what it was doing. An installation that ends as it should leaves none.
+ConditionDirectoryNotEmpty=/var/lib/dpkg/updates
+# The login screen comes first.
+After=display-manager.service
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/stoa/fpkg-helper repair
+Nice=5
