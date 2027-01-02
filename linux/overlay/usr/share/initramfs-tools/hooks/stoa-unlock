@@ -1,0 +1,53 @@
+#!/bin/sh
+# An encrypted Stoa asks for its password in plain words when the PC starts, and keeps asking: Ubuntu's scripts give up after three
+# wrong ones and leave you at a text console. This changes only the copies in the start-up image, and whatever doesn't look the
+# way it should stays as it is.
+
+PREREQ="cryptroot"
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+    prereqs) prereqs; exit 0 ;;
+esac
+
+table="$DESTDIR/cryptroot/crypttab"
+code="$DESTDIR/lib/cryptsetup/functions"
+[ -s "$table" ] && [ -f "$code" ] || exit 0
+
+# "none": a person types it. tries=0: as often as it takes.
+sed -i -E '/tries=/b; s/^(\S+\s+\S+\s+none)\s+(\S+)\s*$/\1 \2,tries=0/; t; s/^(\S+\s+\S+\s+none)\s*$/\1 tries=0/' "$table"
+
+question='keyscriptarg="Please unlock disk $CRYPTTAB_NAME: "'
+if grep -qF "$question" "$code" && grep -q '^cryptsetup_message() {$' "$code"; then
+    new="$DESTDIR/stoa-unlock.new"
+    sed -e 's/keyscriptarg="Please unlock disk $CRYPTTAB_NAME: "/keyscriptarg="$(stoa_question "$1"): "/' \
+        -e 's/^cryptsetup_message() {$/ubuntu_cryptsetup_message() {/' "$code" > "$new"
+    cat >> "$new" <<'END'
+
+# Stoa's words, from the hook stoa-unlock
+stoa_question() {
+    if [ "${1:-0}" -gt 0 ] 2>/dev/null; then
+        if /sbin/cryptsetup luksDump "$CRYPTTAB_SOURCE" 2>/dev/null | grep -q stoa-recovery; then
+            echo "That isn't right. Try again, or type your recovery key"
+        else
+            echo "That isn't right. Try again"
+        fi
+    elif [ "$(grep -c . /cryptroot/crypttab)" = 1 ]; then
+        echo "Password to unlock Stoa"
+    else
+        echo "Password to unlock $CRYPTTAB_NAME"
+    fi
+}
+
+cryptsetup_message() {
+    case "$*" in
+        *"bad password"*|*"set up successfully"*) ;;    # the next question, or Stoa starting, says as much
+        *) ubuntu_cryptsetup_message "$@" ;;
+    esac
+    return 0
+}
+END
+    # Only if it's still a script that can run.
+    if sh -n "$new" 2>/dev/null; then cat "$new" > "$code"; fi
+    rm -f "$new"
+fi
+exit 0

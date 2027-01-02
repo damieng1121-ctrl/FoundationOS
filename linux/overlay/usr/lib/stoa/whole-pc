@@ -204,9 +204,12 @@ def put_back():
             m = json.loads(text)
             total = m.get("total_bytes") or total
             if m.get("message_type") == "status" and time.time() - told > 0.7:
-                told = time.time()
-                out(progress=round(2 + 88 * m.get("percent_done", 0), 1), step="Putting everything back",
-                    done_bytes=m.get("bytes_restored", 0), total_bytes=total)
+                told, done = time.time(), m.get("bytes_restored", 0)
+                if done:
+                    out(progress=round(2 + 88 * m.get("percent_done", 0), 1), step="Putting everything back", done_bytes=done,
+                        total_bytes=total)
+                else:   # the total isn't known yet
+                    out(progress=2, step="Looking up what goes where")
     with NewDrive(disk["path"], asked.get("password"), asked.get("recovery")) as new:
         cache = os.path.join(new.root, ".stoa-putting-back")
         rc, err = restic(to, asked["key"], [*there, "--cache-dir", cache, "restore", asked["version"], "--target", new.root, "--sparse",

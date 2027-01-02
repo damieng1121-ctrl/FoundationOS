@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -267,6 +268,7 @@ class NewDrive:
         """password: encrypt it with this one. recovery: a second, long one that opens it too."""
         self.path, self.password, self.recovery = path, password, recovery
         self.root = self.luks = None
+        self.was_luks = False     # was it on an encrypted drive before?
         self.undo = []
 
     def __enter__(self):
@@ -374,13 +376,35 @@ class NewDrive:
             with contextlib.suppress(Trouble):
                 self._mount("efivarfs", os.path.join(self.root, efivars), "-t", "efivarfs")
         note = self._boot_loader(uefi)
-        say(30, "Making the start-up files")
-        self.chroot("update-initramfs", "-u", "-k", "all")
+        self._start_files(say, 30, 85)
         say(85, "Making the start-up menu")
         self.chroot("update-grub")
         say(95, "Writing everything to the drive")
         run("sync")
         return {"uefi": uefi, "note": note}
+
+    def _start_files(self, say, start, end):
+        """The start-up file (initrd) of each kernel, for this drive. If one can't be made, the kernel's own one still does, which
+        came along with everything else, unless an encrypted drive has to be opened with it."""
+        boot = os.path.join(self.root, "boot")
+        kernels = sorted(n.partition("-")[2] for n in os.listdir(boot) if n.startswith("vmlinuz-"))
+        kernels = [k for k in kernels if os.path.isdir(os.path.join(self.root, "lib/modules", k))]
+        if not kernels:
+            raise Trouble("There's no kernel in it that could start the PC.")
+        self.chroot("ldconfig", check=False)    # the list of libraries, which goes wrong if it names one that isn't there
+        for i, k in enumerate(kernels):
+            say(round(start + (end - start) * i / len(kernels)), "Making the start-up files")
+            there = os.path.exists(f"{boot}/initrd.img-{k}")
+            try:
+                self.chroot("update-initramfs", "-u" if there else "-c", "-k", k)
+            except Trouble as wrong:
+                print(f"start-up file for {k}: {wrong}", file=sys.stderr)
+                if there and not self.luks and not self.was_luks:
+                    continue
+                why = [line for line in str(wrong).splitlines() if line.startswith("E: ")] or str(wrong).splitlines()
+                raise Trouble(f"The start-up file for Linux {k} couldn't be made ({why[-1].strip()}). " + (
+                    "An encrypted drive can't start without it. Do it again without encryption: that works without this step, and "
+                    "you can encrypt the drive later." if self.luks and not self.was_luks else "")) from wrong
 
     def _swap(self, files):
         """A swap file is made again rather than copied: what's in it is worth nothing."""
@@ -424,8 +448,11 @@ class NewDrive:
         # crypttab: what has to be unlocked at the start
         kept, lines = False, []
         for f, line in table(os.path.join(self.root, "etc/crypttab")):
-            if f and len(f) >= 2 and (f[0] in ids or old(f[1]) or not resolve(f[1])):
-                line = "# (not in this PC now) " + line
+            if f and len(f) >= 2:
+                mine = f[0] in ids or old(f[1])
+                self.was_luks = self.was_luks or mine
+                if mine or not resolve(f[1]):
+                    line = "# (not in this PC now) " + line
             kept = kept or bool(f) and not line.startswith("#")
             lines.append(line if line.endswith("\n") else line + "\n")
         if self.luks:
@@ -481,7 +508,7 @@ class NewDrive:
 # ---------------------------------------------------------------- passwords of encrypted drives
 
 def name_for(luks):
-    """What an encrypted Stoa is called once it's open. It's in the question when the PC starts: "Please unlock disk Stoa"."""
+    """What an encrypted Stoa is called once it's open: /dev/mapper/Stoa, unless something else has that name just now."""
     return f"luks-{luks}" if os.path.exists("/dev/mapper/Stoa") else "Stoa"
 
 

@@ -32,6 +32,15 @@ def _human(n):
         n /= 1024
 
 
+def _from_usb():
+    """Is this Stoa running from the USB stick? Its "drive" is the PC's memory then, and it's as old as the stick."""
+    try:
+        with open("/proc/cmdline") as f:
+            return "boot=casper" in f.read().split()
+    except OSError:
+        return False
+
+
 class Issue(dict):
     """id, title (short), detail (plain words), severity (warning|problem|tip), fix_label (None = ask Stoa AI).
 
@@ -46,6 +55,8 @@ class Issue(dict):
 # ------------------------------------------------------------------ checks
 
 def check_disk():
+    if _from_usb():
+        return None
     for path, name in (("/", "Stoa's drive"), (HOME, "your home folder")):
         try:
             u = shutil.disk_usage(path)
@@ -60,7 +71,7 @@ def check_disk():
 
 
 def check_packages():
-    if not shutil.which("dpkg"):
+    if not shutil.which("dpkg") or _run("pgrep", "-x", "dpkg|apt-get|apt|unattended-upgr")[0] == 0:   # still installing
         return None
     rc, out, _ = _run("dpkg", "--audit")
     if out.strip() or os.path.exists("/var/lib/dpkg/updates") and os.listdir("/var/lib/dpkg/updates"):
@@ -162,7 +173,7 @@ def check_temperature():
 
 def check_virus_signatures():
     files = glob.glob("/var/lib/clamav/daily.c?d")
-    if not shutil.which("clamscan"):
+    if not shutil.which("clamscan") or _from_usb():
         return None
     newest = max((os.path.getmtime(f) for f in files), default=0)
     if time.time() - newest > 8 * 86400:
@@ -632,12 +643,8 @@ def _save_state(state):
 
 def watch(interval=600):
     """Check every 10 minutes; tell the person once a day about each new problem (not during Game Mode)."""
-    try:
-        with open("/proc/cmdline") as f:
-            if "boot=casper" in f.read():
-                return  # trying Stoa from a USB stick: its "drive" is memory, and there's nothing to look after yet
-    except OSError:
-        pass
+    if _from_usb():
+        return   # someone is trying Stoa: there's nothing to look after yet
     time.sleep(30)
     if not _quiet():  # soon: someone who has just installed the driver may well open Steam first
         state = _load_state()

@@ -366,7 +366,7 @@ class HelperRun(Gtk.Box):
     def _creep(self):
         """A step that takes a minute without a word shouldn't look stuck."""
         if self.next and not self.stopping:
-            self._bar(self.at + (self.next - self.at) * 0.03)
+            self._bar(max(self.at, min(self.at + (self.next - self.at) * 0.03, self.next - 1)))
         return not self.over
 
     def _bar(self, percent):

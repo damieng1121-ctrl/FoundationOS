@@ -14,7 +14,6 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
 import time
 
 sys.path.insert(0, "/usr/lib/stoa")
@@ -140,160 +139,22 @@ def window():
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gdk, GLib, Gtk, Pango
     import newdrive_ui as nd
+    from pages import Pages, V, button, choice, column, css, label, picture, row, text
     import stoa_ui as ui
 
-    css = ui.css
-    V, H = Gtk.Orientation.VERTICAL, Gtk.Orientation.HORIZONTAL
-
-    def label(text, *classes, **options):
-        return css(Gtk.Label(label=text, xalign=0, **options), *classes)
-
-    def text(words, *classes, **options):
-        return label(words, *classes, wrap=True, max_width_chars=70, **options)
-
-    def button(words, clicked, style="f-ghost"):
-        b = css(Gtk.Button(label=words, valign=Gtk.Align.CENTER), style)
-        b.connect("clicked", lambda *_: clicked())
-        return b
-
-    def row(*widgets, spacing=10, last=None):
-        r = Gtk.Box(orientation=H, spacing=spacing)
-        for w in widgets:
-            r.pack_start(w, False, False, 0)
-        if last:
-            r.pack_end(last, False, False, 0)
-        return r
-
-    def column(*widgets, spacing=6):
-        c = Gtk.Box(orientation=V, spacing=spacing)
-        for w in widgets:
-            c.pack_start(w, False, False, 0)
-        return c
-
-    def picture(name, size=40):
-        img = Gtk.Image.new_from_icon_name(name, Gtk.IconSize.DIALOG)
-        img.set_pixel_size(size)
-        return img
-
-    def choice(icon, title, words, clicked):
-        """A big button with a picture and what it does."""
-        b = css(Gtk.Button(), "f-card")
-        what = column(label(title, "f-h2"), text(words, "f-muted"), spacing=3)
-        b.add(row(picture(icon), what, spacing=14))
-        b.connect("clicked", lambda *_: clicked())
-        b.get_accessible().set_name(title)
-        return b
-
-    class Window(Gtk.Window):
+    class Window(Pages):
         def __init__(self):
-            super().__init__(title="Backup")
-            self.set_default_size(*ui.fit_size(680, 680))
-            self.set_icon_name("deja-dup")
-            self.serial = 0
-            self.box = None
+            super().__init__("Backup", "deja-dup")
             self.restoring = False
-            self.asking = None    # the question that's open
             self.connect("delete-event", self.closing)
             self.connect("destroy", Gtk.main_quit)
-            self.connect("key-press-event", self.key)
-            self.back = None
-            (self.main if backup.load().get("to") else self.start)()
+            if "--put-back" in sys.argv and ui.is_live():   # the button in the USB stick's Welcome window
+                self.look("pc")
+            else:
+                (self.main if backup.load().get("to") else self.start)()
             self.show_all()
             if not (shutil.which("restic") and shutil.which("rclone") and shutil.which("avahi-browse")):   # an update brings them later
                 ui.CommandRunner(self, "Getting what Backup needs", ["pkexec", "/usr/lib/stoa/fpkg-helper", "extras"], compact=True)
-
-        # ---------------------------------------------------- pages
-
-        def page(self, title, words="", back=None):
-            """A fresh page: what was on it is gone, and answers to its questions are ignored from now on."""
-            self.serial += 1
-            self.back = back
-            if self.get_child():
-                self.get_child().destroy()
-            outer = Gtk.Box(orientation=V, spacing=12)
-            outer.set_border_width(20)
-            head = [label(title, "f-title")]
-            if back:
-                b = css(Gtk.Button.new_from_icon_name("go-previous", Gtk.IconSize.BUTTON), "f-ghost")
-                b.get_accessible().set_name("Back")
-                b.connect("clicked", lambda *_: back())
-                head.insert(0, b)
-            outer.pack_start(row(*head, spacing=12), False, False, 0)
-            if words:
-                outer.pack_start(text(words, "f-muted"), False, False, 0)
-            scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
-            self.box = Gtk.Box(orientation=V, spacing=12)
-            scroll.add(self.box)
-            outer.pack_start(scroll, True, True, 0)
-            self.foot = Gtk.Box(orientation=V, spacing=8)
-            outer.pack_start(self.foot, False, False, 0)
-            self.add(outer)
-            outer.show_all()
-            return self.box
-
-        def put(self, *widgets):
-            for w in widgets:
-                self.box.pack_start(w, False, False, 0)
-                w.show_all()
-            return widgets[-1]
-
-        def bottom(self, *widgets):
-            """The button at the end of a page, and what went wrong or is going on above it."""
-            self.message = text("", "f-muted")
-            self.message.set_no_show_all(True)
-            self.wait = Gtk.Spinner()
-            self.wait.set_no_show_all(True)
-            self.foot.pack_start(row(self.wait, self.message), False, False, 0)
-            self.foot.pack_start(row(last=row(*widgets)), False, False, 0)
-            self.foot.show_all()
-
-        def key(self, _w, e):
-            if e.keyval == Gdk.KEY_Escape and self.back:
-                self.back()
-                return True
-            return False
-
-        def say(self, words, busy=False, error=False):
-            for c in ("f-muted", "d-warn"):
-                self.message.get_style_context().remove_class(c)
-            css(self.message, "d-warn" if error else "f-muted")
-            self.message.set_text(words)
-            self.message.set_visible(bool(words))
-            self.wait.set_visible(busy)
-            (self.wait.start if busy else self.wait.stop)()
-
-        def work(self, do, then, words="", failed=None, using=()):
-            """do() in the background, then then(what it gave). A Problem goes to failed, or under the page."""
-            serial = self.serial
-            for w in using:
-                w.set_sensitive(False)
-            if words:
-                self.say(words, busy=True)
-
-            def ended(result):
-                if serial != self.serial:
-                    return
-                for w in using:
-                    w.set_sensitive(True)
-                if words:
-                    self.say("")
-                if isinstance(result, backup.Problem):
-                    (failed or (lambda e: self.say(e.text, error=True)))(result)
-                elif isinstance(result, Exception):
-                    self.say(f"That didn't work: {result}", error=True)
-                else:
-                    then(result)
-
-            def go():
-                try:
-                    result = do()
-                except Exception as e:  # noqa: BLE001
-                    result = e
-                GLib.idle_add(lambda: ended(result) and False)
-            threading.Thread(target=go, daemon=True).start()
-
-        def ask(self, title, words, yes, danger=False):
-            return nd.ask(self, title, words, yes, danger)
 
         # ---------------------------------------------------- choosing where to
 
@@ -306,8 +167,6 @@ def window():
                                 "empty drive.", lambda: self.look("pc")),
                          choice("user-home", "Get files out of a backup", "Open an earlier backup and copy files out of it.",
                                 lambda: self.look("files")))
-                self.put(text("Is the backup on a NAS? Then connect this PC to your network first, with the network icon on the "
-                              "taskbar.", "f-muted"))
                 return
             self.page("Backup", "A copy on another drive, kept up to date by itself. If this PC's drive fails, or a file is deleted or "
                                 "changed by mistake, you can get it back, also as it was last week.")
@@ -322,6 +181,9 @@ def window():
             self.put(choice("network-server", "On a NAS", "A Synology or another network drive in your home.", self.nas),
                      choice("drive-harddisk-usb", "On another drive", "A USB drive, or another drive in this PC.",
                             self.other_drive))
+            if ui.is_live():
+                self.put(text("Is it on a NAS? Then connect this PC to your network first, with the network icon on the taskbar.",
+                              "f-muted"))
 
         def before(self):
             return self.look if self.looking else self.main if backup.load().get("to") else self.start
@@ -807,7 +669,7 @@ def window():
                 kind, title, small_, offers, far = state()
                 words_, wrong = whole_state(backup.progress(), backup.state())
                 about.set_text(words_)
-                (about.get_style_context().add_class if wrong else about.get_style_context().remove_class)("d-warn")
+                (about.get_style_context().add_class if wrong else about.get_style_context().remove_class)("f-warn")
                 allow.set_visible(wrong and backup.state()["whole_error"]["code"] == "allow" and kind != "busy")
                 head.set_text(title)
                 small.set_text(small_)
@@ -830,7 +692,7 @@ def window():
                     st = backup.state()
                     if kind in ("good", "late"):
                         if st.get("away"):
-                            notes.pack_start(text("Not in the last backup, because it wasn't there: " + ", ".join(st["away"]), "d-warn"),
+                            notes.pack_start(text("Not in the last backup, because it wasn't there: " + ", ".join(st["away"]), "f-warn"),
                                              False, False, 0)
                         if st.get("unread"):
                             some = ", ".join(st["unread"][:3])
@@ -1033,7 +895,7 @@ def window():
             def show(found):
                 wait.destroy()
                 if not found:
-                    self.put(text("There's no finished backup of the whole PC here.", "d-warn"))
+                    self.put(text("There's no finished backup of the whole PC here.", "f-warn"))
                     return
                 group, radios = None, []
                 for v in found[:60]:
@@ -1052,7 +914,7 @@ def window():
 
             def failed(e):
                 wait.destroy()
-                self.put(text(e.text, "d-warn"))
+                self.put(text(e.text, "f-warn"))
             self.work(get, show, failed=failed)
 
         def whole_target(self, b, v, about, back):
@@ -1123,7 +985,7 @@ def window():
                 self.page("The PC is back", f"Everything from the backup is on {model}, and the PC can start from it.")
                 self.put(*map(text, nd.how_to_start(model, encrypted)))
                 if said.get("missing"):
-                    self.put(text(f"{len(said['missing'])} files couldn't be put back, such as " + ", ".join(said["missing"][:3]), "d-warn"))
+                    self.put(text(f"{len(said['missing'])} files couldn't be put back, such as " + ", ".join(said["missing"][:3]), "f-warn"))
                 if request["to"]["kind"] == "smb":
                     self.put(text("Backup goes on by itself from there, in the same place.", "f-muted"))
                 self.bottom(button("Restart now", nd.restart, "f-primary"))
@@ -1148,9 +1010,6 @@ def window():
                              cancel=True)
 
     ui.apply_css()
-    p = Gtk.CssProvider()
-    p.load_from_data(b".d-warn { color: #ffb36b; }")
-    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     GLib.set_prgname("stoa-backup")
     os.makedirs(backup.RUN, mode=0o700, exist_ok=True)
     with open(WINDOW, "w") as f:
