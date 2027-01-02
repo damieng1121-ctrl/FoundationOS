@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=VPN
+Comment=Hide your address from websites, with a free VPN or a server of your own
+Exec=stoa-vpn
+Icon=network-vpn
+Categories=Network;Settings;
+Keywords=vpn;wireguard;proton;nord;nordvpn;private internet access;pia;privacy;private;ip address;hide;location;country;tunnel;

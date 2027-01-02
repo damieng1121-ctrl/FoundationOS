@@ -7,10 +7,15 @@ import subprocess
 import sys
 
 
-def _run(*cmd, timeout=4):
+LATE = "late"    # no answer in time, as on a PC that's very busy: that says nothing about how things are
+
+
+def _run(*cmd, timeout=4, late=""):
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        return late
+    except OSError:
         return ""
 
 
@@ -30,12 +35,22 @@ def _fields(line):
     return out + [cur]
 
 
-def network():
+def devices():
+    """[[type, state, connection]] of what's there to be online with, or LATE"""
+    out = _run("nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "device", late=LATE)
+    return LATE if out == LATE else [p for p in map(_fields, out.splitlines()) if len(p) >= 3]
+
+
+def vpn_on(now):
+    """Does one of these devices belong to a VPN that's on?"""
+    return any(kind in ("wireguard", "tun") and state.startswith("connected") for kind, state, *_ in now)
+
+
+def network(now=None):
     """-> (kind, name, signal) kind in wifi|ethernet|none"""
-    out = _run("nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "device")
-    for line in out.splitlines():
-        parts = _fields(line)
-        if len(parts) >= 3 and parts[1] == "connected":
+    now = devices() if now is None else now
+    for parts in [] if now == LATE else now:
+        if parts[1] == "connected":
             if parts[0] == "wifi":
                 # Show the network's own name (SSID), not the connection profile's ("Wi-Fi connection 1").
                 now = next((n for n in wifi_networks() if n["active"]), None)
@@ -110,7 +125,11 @@ def set_airplane(on):
 
 def bluetooth():
     """None when there is no adapter, else True/False for powered."""
-    if not shutil.which("bluetoothctl"):
+    try:   # without an adapter, bluetoothctl would wait for the Bluetooth service, which doesn't run then
+        here = any(name.startswith("hci") for name in os.listdir("/sys/class/bluetooth"))
+    except OSError:
+        here = False
+    if not here or not shutil.which("bluetoothctl"):
         return None
     out = _run("bluetoothctl", "show", timeout=3)
     if "Controller" not in out:
@@ -122,9 +141,11 @@ def set_bluetooth(on):
     _run("bluetoothctl", "power", "on" if on else "off")
 
 
-def volume():
-    """-> (0..100, muted) or None"""
-    out = _run("wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@")
+def volume(late=None):
+    """-> (0..100, muted), None without sound, or late if there's no answer in time"""
+    out = _run("wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@", late=LATE)
+    if out == LATE:
+        return late
     m = re.search(r"([\d.]+)", out)
     if not m:
         return None
@@ -139,8 +160,10 @@ def toggle_mute():
     _run("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle")
 
 
-def volume_icon():
-    v = volume()
+def volume_icon(v):
+    """The sign for what volume() gave, or None if it came too late"""
+    if v == LATE:
+        return None
     if not v:
         return "audio-volume-muted-symbolic"
     pct, muted = v

@@ -13,6 +13,7 @@ from gi.repository import Gio, GLib, Gtk
 import apps
 import system
 import theme
+import vpn
 from popup import Popup
 
 
@@ -42,27 +43,32 @@ class QuickSettings(Popup):
         self.panel.pack_start(self.stack, True, True, 0)
         self._build_main()
         self._build_wifi()
+        # What this PC has, soon after signing in: then the panel has its right shape from the first time on.
+        GLib.timeout_add_seconds(15, lambda: self.refresh() and False)
 
     # ---------------------------------------------------------------- main page
     def _build_main(self):
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         page.set_border_width(18)
-        grid = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
+        self.grid = Gtk.Grid(column_spacing=10, row_spacing=10, column_homogeneous=True)
         # The Wi-Fi button opens the list of nearby networks (with an on/off switch at the top).
         self.t_wifi = self._tile("network-wireless-symbolic", "Wi-Fi", lambda *_: self._show_wifi())
         self.t_bt = self._tile("bluetooth-active-symbolic", "Bluetooth", self._toggle_bt)
         self.t_air = self._tile("airplane-mode-symbolic", "Airplane mode", self._toggle_air)
-        grid.attach(self.t_wifi, 0, 0, 1, 1)
-        grid.attach(self.t_bt, 1, 0, 1, 1)
-        grid.attach(self.t_air, 2, 0, 1, 1)
         self.t_game = self._tile("applications-games-symbolic", "Game mode", self._toggle_game)
-        grid.attach(self.t_game, 0, 1, 1, 1)
-        page.pack_start(grid, False, False, 0)
+        self.t_vpn = self._tile("network-vpn-symbolic", "VPN", self._toggle_vpn)
+        self.tiles = (self.t_wifi, self.t_bt, self.t_air, self.t_game, self.t_vpn)
+        for tile in self.tiles:
+            self.grid.add(tile)
+        self._use(self.t_bt, False)   # until it's known that this PC has Bluetooth
+        self._close_gaps()
+        page.pack_start(self.grid, False, False, 0)
 
         self.vol_row, self.vol_scale, self.vol_icon = self._slider("audio-volume-high-symbolic", system.set_volume,
                                                                    on_icon=system.toggle_mute)
         page.pack_start(self.vol_row, False, False, 0)
         self.bri_row, self.bri_scale, _ = self._slider("display-brightness-symbolic", system.set_brightness)
+        self._use(self.bri_row, False)
         page.pack_start(self.bri_row, False, False, 0)
 
         foot = theme.css(Gtk.Box(spacing=8), "fs-footer")
@@ -123,6 +129,21 @@ class QuickSettings(Popup):
             (box.more.get_style_context().add_class if on else box.more.get_style_context().remove_class)("fs-on")
         b.label.set_text(sub or b.title)
 
+    def _use(self, widget, yes):
+        """Show it or not, and leave it so when the panel opens (which shows everything that isn't marked like this)."""
+        if yes and not widget.get_visible():
+            widget.set_no_show_all(False)
+            widget.show_all()
+        elif not yes:
+            widget.hide()
+        widget.set_no_show_all(True)
+
+    def _close_gaps(self):
+        """The tiles stand next to each other, also without those that this PC has no use for."""
+        for i, tile in enumerate(t for t in self.tiles if t.get_visible() or not t.get_no_show_all()):
+            self.grid.child_set_property(tile, "left-attach", i % 3)
+            self.grid.child_set_property(tile, "top-attach", i // 3)
+
     def refresh(self):
         def read():
             return {
@@ -130,22 +151,24 @@ class QuickSettings(Popup):
                 "bt": system.bluetooth(), "air": system.airplane(), "vol": system.volume(),
                 "bri": system.brightness(), "bat": system.battery(),
                 "game": os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "stoa-gamemode")),
+                "vpn": next((v["name"] for v in vpn.vpns() if v["on"]), None),
             }
 
         def show(s):
             kind, name, _ = s["net"]
-            self._set_tile(self.t_wifi, s["wifi"], name if kind == "wifi" else ("Wi-Fi" if s["has_wifi"] else "No Wi-Fi"))
+            self._set_tile(self.t_wifi, s["wifi"] and s["has_wifi"], name if kind == "wifi" else ("Wi-Fi" if s["has_wifi"] else "No Wi-Fi"))
             self.t_wifi.set_sensitive(s["has_wifi"])
-            self.t_bt.set_visible(s["bt"] is not None)
+            self._use(self.t_bt, s["bt"] is not None)
+            self._close_gaps()
             self._set_tile(self.t_bt, bool(s["bt"]))
             self._set_tile(self.t_air, s["air"])
             self._set_tile(self.t_game, s["game"])
+            self._set_tile(self.t_vpn, bool(s["vpn"]), s["vpn"])
             if s["vol"]:
-                pct, muted = s["vol"]
-                with_block(self.vol_scale, pct)
-                self.vol_icon.set_from_icon_name(system.volume_icon(), Gtk.IconSize.BUTTON)
-            self.vol_row.set_visible(s["vol"] is not None)
-            self.bri_row.set_visible(s["bri"] is not None)
+                with_block(self.vol_scale, s["vol"][0])
+                self.vol_icon.set_from_icon_name(system.volume_icon(s["vol"]), Gtk.IconSize.BUTTON)
+            self._use(self.vol_row, s["vol"] is not None)
+            self._use(self.bri_row, s["bri"] is not None)
             if s["bri"] is not None:
                 with_block(self.bri_scale, s["bri"])
             if s["bat"]:
@@ -162,6 +185,22 @@ class QuickSettings(Popup):
 
     def _toggle_game(self, *_):
         bg(lambda: subprocess.run(["stoa-gamemode", "toggle"], capture_output=True), lambda r: self.refresh())
+
+    def _toggle_vpn(self, *_):
+        """Switch the VPN that was used last on or off. Without one, or if it doesn't work, its window helps."""
+        def toggle():
+            have = vpn.vpns()
+            if have:
+                vpn.switch(have[0]["uuid"], not have[0]["on"])
+                return "" if have[0]["on"] else have[0]["name"]
+            return None
+
+        def done(name):
+            self._set_tile(self.t_vpn, bool(name), name)
+            if name is None:
+                self._run("stoa-vpn")
+        self.t_vpn.button.label.set_text("One moment…")
+        bg(toggle, done)
 
     def _toggle_bt(self, *_):
         bg(lambda: system.set_bluetooth(not system.bluetooth()), lambda r: self.refresh())

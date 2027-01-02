@@ -296,6 +296,26 @@ code is in `/usr/lib/stoa/backup.py` and `/usr/lib/stoa/whole-pc`.
 them, also at every start, makes a folder for games, formats USB sticks and shows which letter Windows programs see
 (their C: is a folder on Stoa's own drive). **Disk Utility** and **Disk Space** open from there.
 
+## VPN
+
+**VPN** (`stoa-vpn`, also in Settings) hides your address from websites, and what you do from the network you're on. You don't
+have to pay for one:
+
+- **Proton VPN** has a free plan without a limit on how much you use, but with few countries to choose from. Stoa installs it
+  from the Store.
+- **A server of your own:** get a small server with Ubuntu or Debian in the cloud (some companies have a free one). Stoa signs
+  in to it, sets WireGuard up with automatic security updates, adds this PC and shows a QR code for your phone. It hides where
+  you are, but the address is yours alone, so websites can still tell that it's the same person each time. Some streaming
+  services block servers like this.
+- **From a VPN company:** choose the WireGuard file from your account there, or paste what's in it.
+
+The **VPN** tile in Quick Settings switches it on and off, and the taskbar shows a sign while it's on. Everything goes through
+it then, also IPv6 and the look-up of names: if the server can't be reached, nothing goes past it. Your own network (NAS,
+printer) stays reachable. `stoa-vpn --status` says which one is on and what websites see.
+
+The server's set-up is `/usr/lib/stoa/vpn-server.sh`. Only the public keys of your devices are kept there. The server restarts by
+itself at 04:30 when a security update needs that. The cloud company's firewall has to let UDP port 51820 in.
+
 ## Printing and scanning
 
 Printers on your network (Wi-Fi/Ethernet) and most USB printers appear automatically - modern printers

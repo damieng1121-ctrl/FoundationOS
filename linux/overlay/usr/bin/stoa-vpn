@@ -1,0 +1,360 @@
+#!/usr/bin/python3
+"""VPN: switch a VPN on and off, add one from a VPN company, or turn a small server into one that's only yours."""
+import contextlib
+import os
+import socket
+import sys
+
+sys.path.insert(0, "/usr/lib/stoa")
+import vpn  # noqa: E402
+
+PROTON = "com.protonvpn.www.desktop"
+HELP = """stoa-vpn            open the window
+stoa-vpn --status   say which VPN is on, and what websites see
+stoa-vpn --on       switch the one that was used last on
+stoa-vpn --off      switch it off"""
+
+
+def without_window(what):
+    try:
+        have = vpn.vpns()
+        on = [v for v in have if v["on"]]
+        if what == "--off":
+            for v in on:
+                vpn.switch(v["uuid"], False)
+        elif what == "--on":
+            if not have:
+                sys.exit("No VPN is set up yet. Open VPN from the Stoa menu to add one.")
+            vpn.switch(have[0]["uuid"], True)
+        now = [v["name"] for v in vpn.vpns() if v["on"]]
+        print(f"{now[0]} is on." if now else "No VPN is on." if have else "No VPN is set up yet. Open VPN from the Stoa menu to add one.")
+        if what != "--off":
+            ip, where = vpn.seen_as()
+            print(f"Websites see {ip}" + (f" in {where}." if where else "."))
+    except vpn.Problem as e:
+        sys.exit(e.text)
+
+
+def window():
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import GdkPixbuf, Gio, GLib, Gtk
+    from pages import Pages, button, card, choice, column, css, label, picture, row, text
+    import stoa_ui as ui
+
+    def entry(hint="", secret=False, width=34):
+        return css(Gtk.Entry(placeholder_text=hint, visibility=not secret, width_chars=width, activates_default=False), "f-search")
+
+    def field(name, widget, note=""):
+        return column(label(name, "f-h2"), widget, *([text(note, "f-muted")] if note else []), spacing=4)
+
+    def qr(png, size):
+        loader = GdkPixbuf.PixbufLoader()
+        loader.write(png)
+        loader.close()
+        img = Gtk.Image.new_from_pixbuf(loader.get_pixbuf().scale_simple(size, size, GdkPixbuf.InterpType.NEAREST))
+        img.get_accessible().set_name("QR code for the WireGuard app")
+        return img
+
+    class Window(Pages):
+        def __init__(self):
+            super().__init__("VPN", "network-vpn")
+            self.connect("destroy", Gtk.main_quit)
+            self.form = {}    # what was typed about the server, for the next try
+            self.shown = None    # the VPNs on the page, while that's the one with the switches
+            self.connect("notify::is-active", lambda *_: self.look_again())
+            self.show_all()
+            self.main()
+
+        # ------------------------------------------------ the VPNs there are
+
+        def main(self):
+            self.page("VPN", "A VPN hides your address from websites, and what you do from the network you're on.")
+            self.bottom()
+            self.work(vpn.vpns, self.listed)
+
+        def listed(self, have):
+            if not have:
+                self.add_page(first=True)
+                return
+            self.seen = text("")
+            self.shown = (self.serial, have)
+            self.put(self.seen, *(self.one(v) for v in have), row(button("Add another…", self.add_page)))
+            self.look([v for v in have if v["on"]])
+
+        def one(self, v):
+            switch = Gtk.Switch(active=v["on"], valign=Gtk.Align.CENTER)
+            switch.get_accessible().set_name(v["name"])
+            switch.connect("notify::active", lambda s, _p: self.switch(v, s))
+            auto = Gtk.CheckButton(label="Switch it on by itself when the PC starts", active=v["auto"])
+            auto.connect("toggled", lambda b: self.work(lambda: vpn.always(v["uuid"], b.get_active()), lambda _r: self.main(), failed=self.again,
+                                                                 using=(b,)))
+            options = [button("Remove…", lambda: self.remove(v))]
+            if v["uuid"] in vpn.servers():
+                options.insert(0, button("Add a phone or PC…", lambda: self.server(v["uuid"])))
+            return card(row(picture("network-vpn", 32), label(v["name"], "f-h2"), last=switch, spacing=12),
+                        *([auto] if v["kind"] == "wireguard" else []),    # (NetworkManager can't do it for the other kinds)
+                        row(*options))
+
+        def switch(self, v, widget):
+            on = widget.get_active()
+            self.seen.set_text("Switching it on…" if on else "Switching it off…")
+            self.work(lambda: vpn.switch(v["uuid"], on), lambda _r: self.main(), failed=self.again, using=(widget,))
+
+        def look_again(self):
+            """Back in this window: a VPN may have been switched in Quick Settings meanwhile."""
+            if self.is_active() and self.shown and self.shown[0] == self.serial:
+                self.work(vpn.vpns, lambda have: have != self.shown[1] and self.main())
+
+        def again(self, e):
+            """Something didn't work: show how things are now, and what was said."""
+            self.main()
+            self.say(e.text, error=True)
+
+        def look(self, on):
+            """What websites see now, as proof that it works."""
+            self.seen.set_text("Looking what websites see…")
+
+            def show(seen):
+                ip, where = seen
+                self.seen.set_text((f"{on[0]['name']} is on. " if on else "No VPN is on. ") +
+                                   f"Websites see {ip}" + (f", in {where}." if where else "."))
+
+            def silent(_e):
+                if not on:
+                    self.seen.set_text("No VPN is on, and this PC isn't online.")
+                    return
+                own = on[0]["uuid"] in vpn.servers()
+                self.seen.set_text(
+                    f"{on[0]['name']} is on, but nothing comes through. Nothing goes past it either, so switch it off to be online again." +
+                    (f"\n\nMost often, the cloud company's own firewall is still closed. Let UDP port {vpn.PORT} in there, for every "
+                     "address (0.0.0.0/0), then try again." if own else ""))
+                css(self.seen, "f-warn")
+            self.work(lambda: vpn.seen_as(), show, failed=silent)
+
+        def remove(self, v):
+            own = vpn.servers().get(v["uuid"])
+            if self.ask(f"Remove {v['name']}?", "Stoa forgets this VPN and its keys." + (
+                    f"\n\nThe server at {own['host']} stays as it is. If you don't need it any more, delete it with the company that you "
+                    "have it from." if own else ""), "Remove", danger=True):
+                self.work(lambda: vpn.remove(v["uuid"]), lambda _r: self.main(), "Removing it…", failed=self.again)
+
+        # ------------------------------------------------ adding one
+
+        def add_page(self, first=False):
+            self.page("VPN" if first else "Add a VPN",
+                      "A VPN hides your address from websites, and what you do from the network you're on. You don't have to pay for one:",
+                      back=None if first else self.main)
+            proton = Gio.DesktopAppInfo.new(PROTON) if PROTON in {a.get_id() for a in Gio.AppInfo.get_all()} else None
+            self.put(
+                choice("com.protonvpn.www" if Gtk.IconTheme.get_default().has_icon("com.protonvpn.www") else "network-vpn",
+                       "Open Proton VPN" if proton else "Proton VPN, free",
+                       "The easiest way. The free plan has no limit on how much you use, but few countries to choose from.",
+                       (lambda: proton.launch([], None)) if proton else lambda: ui.spawn("stoa-store", "--search", "Proton VPN")),
+                choice("network-server", "A server of your own",
+                       "Stoa turns a small server in the cloud into a VPN that only you use, for your PCs and phones. Some clouds have a free one.",
+                       self.server),
+                choice("document-open", "From a VPN company",
+                       "You already have a VPN: add it with the WireGuard file from your account there.", self.company))
+            self.bottom()
+
+        def company(self):
+            self.page("From a VPN company", "On the company's website, sign in and look for “WireGuard” (often under Downloads or Manual "
+                      "set-up). It gives you a file that ends in .conf.", back=self.add_page)
+            name = entry("For example: Nord")
+            view = css(Gtk.TextView(monospace=True, wrap_mode=Gtk.WrapMode.CHAR, accepts_tab=False), "f-log")
+            view.get_accessible().set_name("What's in the file")
+            sw = Gtk.ScrolledWindow()
+            sw.set_size_request(-1, 190)
+            sw.add(view)
+
+            def choose():
+                path = self.choose("The WireGuard file", "WireGuard files", "*.conf")
+                if not path:
+                    return
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        view.get_buffer().set_text(f.read(100_000))
+                except OSError as e:
+                    self.say(f"This file can't be read: {e.strerror}.", error=True)
+                    return
+                if not name.get_text():
+                    name.set_text(os.path.splitext(os.path.basename(path))[0])
+
+            def add():
+                b = view.get_buffer()
+                what = b.get_text(b.get_start_iter(), b.get_end_iter(), False)
+                if not what.strip():
+                    self.say("Choose the file first, or paste what's in it.", error=True)
+                    return
+                self.work(lambda: vpn.add(name.get_text(), what), self.switch_on, "Adding it…", using=(go,))
+            go = button("Add and switch on", add, "f-primary")
+            self.put(row(button("Choose the file…", choose)), field("Or paste what's in it", sw), field("What to call it", name))
+            self.bottom(go)
+
+        def choose(self, title, kind, *patterns, folder=None):
+            d = Gtk.FileChooserNative.new(title, self, Gtk.FileChooserAction.OPEN, "Choose", "Cancel")
+            for named, wanted in ((kind, patterns), ("All files", ("*",))):
+                f = Gtk.FileFilter()
+                f.set_name(named)
+                for p in wanted:
+                    f.add_pattern(p)
+                d.add_filter(f)
+            usual = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) or os.path.expanduser("~/Downloads")
+            d.set_current_folder(folder or (usual if os.path.isdir(usual) else os.path.expanduser("~")))
+            path = d.get_filename() if d.run() == Gtk.ResponseType.ACCEPT else None
+            d.destroy()
+            return path
+
+        def switch_on(self, uuid):
+            self.work(lambda: vpn.switch(uuid, True), lambda _r: self.main(), "Switching it on…", failed=self.again)
+
+        # ------------------------------------------------ a server of your own
+
+        def server(self, uuid=None):
+            """Sign in to a server and make it a VPN. uuid: that of a VPN whose server gets another device."""
+            known = self.form or (vpn.servers().get(uuid) if uuid else None) or {}
+            self.page("Add a phone or PC" if uuid else "A server of your own",
+                      "Stoa signs in to the server once more." if uuid else
+                      "First get a small server in the country that you want to appear in, with Ubuntu on it. Oracle Cloud has a free one; "
+                      "elsewhere they cost a few pounds a month. Then fill in what the company tells you about it.",
+                      back=self.main if uuid else self.add_page)
+            host = entry("For example: 203.0.113.10")
+            host.set_text(known.get("host", ""))
+            user = entry("Often ubuntu, debian or root")
+            user.set_text(known.get("user", ""))
+            by_key = Gtk.RadioButton.new_with_label(None, "With a key file")
+            by_password = Gtk.RadioButton.new_with_label_from_widget(by_key, "With a password")
+            path = {"key": known.get("key") if os.path.isfile(known.get("key") or "") else None}
+            password = entry(secret=True)
+            password.get_accessible().set_name("Password")
+            chosen = label(os.path.basename(path["key"]) if path["key"] else "No file chosen", "f-muted")
+
+            def choose():
+                path["key"] = self.choose("The private key for the server", "Key files", "*.key", "*.pem", "id_*",
+                                          folder=os.path.dirname(path["key"]) if path["key"] else None) or path["key"]
+                chosen.set_text(os.path.basename(path["key"]) if path["key"] else "No file chosen")
+            file_row = row(button("Choose the key file…", choose), chosen)
+            how = Gtk.Stack(vhomogeneous=False)
+            how.add_named(file_row, "key")
+            how.add_named(password, "password")
+            by_key.connect("toggled", lambda b: how.set_visible_child_name("key" if b.get_active() else "password"))
+            this_pc = Gtk.CheckButton(label="This PC", active=not uuid)
+            phone = Gtk.CheckButton(label="My phone or another PC", active=True)
+            self.put(field("Address", host), field("User name", user),
+                     column(label("Signing in", "f-h2"), row(by_key, by_password), how, spacing=6))
+            if not uuid:
+                self.put(column(label("Use it on", "f-h2"), row(this_pc, phone), spacing=6))
+                self.put(card(label("Let the VPN in", "f-h2"), text(
+                    f"Most cloud companies have a firewall of their own. On their website, let UDP port {vpn.PORT} in for your server, from "
+                    "every address (0.0.0.0/0). At Oracle that's an ingress rule in the security list of its network.", "f-muted")))
+            else:
+                device = entry("For example: My tablet")
+                self.put(field("What to call it", device, "If the server knows this name already, the code from before stops working."))
+            if known.get("by_password"):
+                by_password.set_active(True)
+            how.show_all()
+            how.set_visible_child_name("password" if known.get("by_password") else "key")
+
+            def go_on():
+                self.form = {"host": host.get_text().strip(), "user": user.get_text().strip(), "key": path["key"],
+                             "by_password": by_password.get_active()}
+                if by_key.get_active() and not path["key"]:
+                    self.say("Choose the key file that belongs to the server.", error=True)
+                elif by_password.get_active() and not password.get_text():
+                    self.say("Type the password for the server.", error=True)
+                elif uuid and not device.get_text().strip():
+                    self.say("Give the phone or PC a name.", error=True)
+                elif not uuid and not (this_pc.get_active() or phone.get_active()):
+                    self.say("Choose what you want to use it on.", error=True)
+                else:
+                    self.make(uuid, ["=" + device.get_text()] if uuid else
+                              ["=" + socket.gethostname()] * this_pc.get_active() + ["+My phone"] * phone.get_active(),
+                              this_pc.get_active() and not uuid, password.get_text() if by_password.get_active() else None)
+            self.bottom(button("Add it" if uuid else "Set it up", go_on, "f-primary"))
+
+        def make(self, uuid, devices, for_this_pc, password):
+            form = dict(self.form)
+            self.page("Setting your VPN up" if not uuid else "Adding it")
+            bar = css(Gtk.ProgressBar(), "f-bar")
+            step = text("")
+            self.put(bar, step, text("This takes a few minutes with a new server.", "f-muted"))
+            self.bottom()
+            serial = self.serial
+
+            def tick():
+                bar.pulse()
+                return serial == self.serial
+            GLib.timeout_add(120, lambda: serial == self.serial and tick())
+
+            def do():
+                made = vpn.make_server(form["host"], form["user"], devices, None if password else form["key"], password,
+                                       say=lambda words: GLib.idle_add(lambda: serial == self.serial and step.set_text(words + "…") and False))
+                mine = None
+                if for_this_pc:
+                    for old in [u for u, s in vpn.servers().items() if s["host"] == form["host"]]:
+                        with contextlib.suppress(vpn.Problem):    # its keys don't work any more
+                            vpn.remove(old)
+                    mine = vpn.add("My VPN", made.pop(0)[1])
+                if mine or uuid:
+                    vpn.own(mine or uuid, form)
+                return made, mine
+
+            def failed(e):
+                if e.code == "changed" and self.ask("Is this a new server?", e.text, "Yes, it's new"):
+                    vpn.forget_server(form["host"])
+                    self.make(uuid, devices, for_this_pc, password)
+                    return
+                self.server(uuid)
+                self.say(e.text, error=True)
+            self.work(do, lambda r: self.ready(*r), failed=failed)
+
+        def ready(self, made, mine):
+            """made: what the other devices need"""
+            self.form = {}
+            self.page("Your VPN is ready")
+            if not made:
+                self.put(text("It's in Quick Settings too, next to the clock."))
+            for d, conf, png in made:
+                steps = text("1. Install the free WireGuard app from the phone's app store.\n"
+                             "2. Open it, press + and choose the QR code.\n"
+                             "3. Point the camera at this picture, and switch it on there.\n\n"
+                             "On another PC, save the file instead and add it there." if png else
+                             "Save the file and copy it to the phone or PC. Open it there with the free WireGuard app.", "f-muted")
+                save = button("Save the file…", lambda c=conf, n=d: self.save(n, c))
+                side = column(label(d, "f-h2"), steps, row(save), spacing=10)
+                self.put(card(row(*([qr(png, 236)] if png else []), side, spacing=18)))
+                self.put(text(f"Only this page has the {'picture' if png else 'file'}. Whoever has it can use your VPN, so don't send it "
+                              "to anyone.", "f-warn"))
+            self.bottom(button("Switch it on", lambda: self.switch_on(mine), "f-primary") if mine else button("Done", self.main, "f-primary"))
+
+        def save(self, name, conf):
+            d = Gtk.FileChooserNative.new("Save the file for the other device", self, Gtk.FileChooserAction.SAVE, "Save", "Cancel")
+            d.set_do_overwrite_confirmation(True)
+            d.set_current_folder(os.path.expanduser("~"))
+            d.set_current_name("".join(c for c in name.lower() if c.isalnum())[:12] + ".conf")
+            path = d.get_filename() if d.run() == Gtk.ResponseType.ACCEPT else None
+            d.destroy()
+            if path:
+                try:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(path)
+                    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+                        f.write(conf)
+                    self.say(f"Saved as {os.path.basename(path)}. Delete it once the other device has it.")
+                except OSError as e:
+                    self.say(f"It couldn't be saved there: {e.strerror}.", error=True)
+
+    ui.apply_css()
+    Window()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] and sys.argv[1] in ("--status", "--on", "--off"):
+        without_window(sys.argv[1])
+    elif sys.argv[1:]:
+        print(HELP)
+    else:
+        window()

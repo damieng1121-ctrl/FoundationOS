@@ -6,8 +6,10 @@ import gi
 gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, GtkLayerShell  # noqa: E402
 
+import appgroup  # noqa: E402
 import apps  # noqa: E402
 from hovertip import HoverTip  # noqa: E402
+from listen import Listen  # noqa: E402
 from popup import Popup, to_layer  # noqa: E402
 import system  # noqa: E402
 import theme  # noqa: E402
@@ -95,13 +97,16 @@ class Taskbar(Gtk.Window):
         self.i_net = sym("network-wired-symbolic")
         self.i_vol = sym("audio-volume-high-symbolic")
         self.i_bat = sym("battery-level-100-symbolic")
-        self.i_bat.set_no_show_all(True)
-        for i in (self.i_net, self.i_vol, self.i_bat):
+        self.i_vpn = sym("network-vpn-symbolic")
+        for i in (self.i_bat, self.i_vpn):
+            i.set_no_show_all(True)
+        for i in (self.i_vpn, self.i_net, self.i_vol, self.i_bat):
             sbox.pack_start(i, False, False, 0)
         status.add(sbox)
         self.status_tip = "Quick settings"
         self.tips.attach(status, lambda: self.status_tip)
         status.connect("clicked", lambda *_: shell.quick.toggle())
+        status.add_events(Gdk.EventMask.SCROLL_MASK)
         status.connect("scroll-event", self._scroll_volume)
         right.pack_start(status, False, False, 0)
 
@@ -117,13 +122,18 @@ class Taskbar(Gtk.Window):
         bar.pack_end(right, False, False, 0)
 
         self.cycle = {}
+        self.turned, self.turning = 0, False    # the volume, by the mouse wheel
         self.windows = Windows(self.refresh_apps, self.follow)
         self.refresh_apps()
         self._tick()
-        GLib.timeout_add_seconds(1, self._tick)
-        self._status()
-        GLib.timeout_add_seconds(4, self._status)
-        GLib.timeout_add_seconds(20, self._updates)
+        self._battery()
+        self._network()
+        self._volume()
+        self.listen = Listen(lambda what: self._network() if what == "network" else self._volume())
+        GLib.timeout_add_seconds(20, self._battery)
+        # How strong the Wi-Fi is, and in case a change was missed.
+        GLib.timeout_add_seconds(60, lambda: (self._network(), self._volume(), True)[2])
+        GLib.timeout_add_seconds(20, lambda: (self._updates(), False)[1])   # once
         GLib.timeout_add_seconds(1800, self._updates)
         self.connect("size-allocate", self._on_size)
         # Right-click on an empty part of the bar: Task Manager and friends, like other desktops.
@@ -137,24 +147,37 @@ class Taskbar(Gtk.Window):
         now = datetime.datetime.now()
         self.l_time.set_text(now.strftime("%H:%M"))
         self.l_date.set_text(now.strftime("%d/%m/%Y"))
+        # Again when the minute changes, but never later than in 20 seconds: the clock may have been set, or the PC was asleep.
+        GLib.timeout_add(min(20000, int((60 - now.second - now.microsecond / 1e6) * 1000) + 30), self._tick)
+        return False
+
+    def _battery(self):
+        bat = system.battery_icon()
+        if bat:
+            self.i_bat.set_from_icon_name(bat, Gtk.IconSize.BUTTON)
+            self.i_bat.show()
         return True
 
-    def _status(self):
-        def read():
-            net = system.network()
-            return system.network_icon(net), system.volume_icon(), system.battery_icon(), net
+    def _volume(self):
+        def show(vol):
+            if vol:    # nothing: the PC is very busy, so what's shown stays
+                self.i_vol.set_from_icon_name(vol, Gtk.IconSize.BUTTON)
+        bg(lambda: system.volume_icon(system.volume(late=system.LATE)), show)
 
-        def show(r):
-            net, vol, bat, (kind, name, _) = r
-            self.i_net.set_from_icon_name(net, Gtk.IconSize.BUTTON)
-            self.i_vol.set_from_icon_name(vol, Gtk.IconSize.BUTTON)
-            if bat:
-                self.i_bat.set_from_icon_name(bat, Gtk.IconSize.BUTTON)
-                self.i_bat.show()
-            tip = {"wifi": f"Wi-Fi: {name}", "ethernet": f"Ethernet: {name}"}.get(kind, "Not connected")
+    def _network(self):
+        def read():
+            now = system.devices()
+            return now if now == system.LATE else (system.network(now), system.vpn_on(now))
+
+        def show(online):
+            if online == system.LATE:
+                return
+            (kind, name, _), vpn = net, _ = online
+            self.i_net.set_from_icon_name(system.network_icon(net), Gtk.IconSize.BUTTON)
+            self.i_vpn.set_visible(vpn)
+            tip = {"wifi": f"Wi-Fi: {name}", "ethernet": f"Ethernet: {name}"}.get(kind, "Not connected") + (" · VPN on" if vpn else "")
             self.status_tip = tip + " · Quick settings"
         bg(read, show)
-        return True
 
     def _updates(self):
         def show(n):
@@ -164,13 +187,30 @@ class Taskbar(Gtk.Window):
         return True
 
     def _scroll_volume(self, w, ev):
-        from gi.repository import Gdk
-        v = system.volume()
-        if v:
-            step = 5 if ev.direction == Gdk.ScrollDirection.UP else -5 if ev.direction == Gdk.ScrollDirection.DOWN else 0
-            system.set_volume(v[0] + step)
-            self.i_vol.set_from_icon_name(system.volume_icon(), Gtk.IconSize.BUTTON)
+        self.turned += 5 if ev.direction == Gdk.ScrollDirection.UP else -5 if ev.direction == Gdk.ScrollDirection.DOWN else 0
+        self._turn_volume()
         return True
+
+    def _turn_volume(self):
+        """Pass on how far the wheel was turned, without keeping the taskbar waiting."""
+        if self.turning or not self.turned:
+            return
+        self.turning = True
+
+        def turn():
+            v = system.volume()
+            by, self.turned = self.turned, 0
+            if not v:
+                return None
+            system.set_volume(v[0] + by)
+            return max(0, min(100, v[0] + by)), v[1]
+
+        def done(v):
+            self.turning = False
+            if v:
+                self.i_vol.set_from_icon_name(system.volume_icon(v), Gtk.IconSize.BUTTON)
+            self._turn_volume()    # it may have been turned further meanwhile
+        bg(turn, done)
 
     def _on_size(self, w, alloc):
         self.search_pill.set_visible(alloc.width > 900)
@@ -199,6 +239,9 @@ class Taskbar(Gtk.Window):
             if app_id in used:
                 continue
             entries.append((apps.for_app_id(app_id), app_id, wl))
+        front = next(((a, w) for a, _key, ws in entries for w in ws if w.get("active") and not w.get("minimized")), None)
+        if front:
+            apps.groups.in_front(appgroup.names_of(front[1].get("app_id") or "", front[0] and front[0].get_id()))
         # Only rebuild the buttons when the set of apps, windows or the active one changes. A window that just
         # changed its title (music players, browsers, timers) only updates that button's tooltip; rebuilding
         # everything each time made the taskbar - and the pointer over it - sluggish.

@@ -144,6 +144,11 @@ with file sharing, also over Wi-Fi) or to another drive, by itself every hour, d
 installed PC. "The whole PC as well" there also covers Stoa itself with its programs; from the Stoa USB stick, Backup > \
 "Put a whole PC back" puts that onto an empty or new drive, encrypted if wanted. Steam games are only in it if chosen. \
 `stoa-backup --status` says how the last one went. Suggest a backup before anything risky, such as erasing a drive.
+- VPN: open_app "VPN" hides the person's address from websites. It offers Proton VPN (free, easiest), a server of their \
+own (Stoa turns a small cloud server with Ubuntu into a WireGuard VPN for their PCs and phones), or the WireGuard file \
+from a VPN company they already pay. The VPN tile in Quick Settings switches it on and off. While it's on, nothing goes \
+past it. Be honest: a server of one's own hides where someone is, but always shows the same address, and streaming \
+services often block such servers. `stoa-vpn --status` says which one is on and what websites see.
 - Task Manager: open_app "Task Manager" to see what's running, end frozen apps, watch CPU, memory, disk, \
 network and graphics use, choose start-up apps, or see every part inside the PC (About this PC). Ctrl+Shift+Esc \
 opens it too. get_system_info includes the full hardware list (CPU, graphics card, memory sticks, drives, USB).

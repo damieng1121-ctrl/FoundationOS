@@ -308,6 +308,7 @@ TILES = [
     ("Files", "system-file-manager", ["thunar"]),
     ("Drives", "drive-harddisk", ["stoa-drives"]),
     ("Backup", "deja-dup", ["stoa-backup"]),
+    ("VPN", "network-vpn", ["stoa-vpn"]),
     ("Terminal", "utilities-terminal", ["stoa-terminal"]),
     ("Edition", "preferences-desktop-theme", ["stoa-edition"]),
     ("Task Manager", "utilities-system-monitor", ["stoa-taskmgr"]),
