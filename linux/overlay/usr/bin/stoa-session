@@ -247,11 +247,20 @@ tidy_up() {
   done
 }
 
+# Stoa's settings for the new graphics engine: the same ones, plus what only that engine can do. The Windows key alone opens the
+# Stoa menu, and the volume and media keys work while the screen is locked.
+engine_settings() {
+  dir="$XDG_RUNTIME_DIR/stoa-engine"
+  [ -n "$XDG_RUNTIME_DIR" ] && mkdir -p "$dir" && ln -sfn /etc/xdg/labwc/autostart "$dir/autostart" && ln -sfn /etc/xdg/labwc/menu.xml "$dir/menu.xml" &&
+    sed -e 's/<!--new-engine \(.*\) -->/\1/' -e 's/<keybind key="XF86/<keybind allowWhenLocked="yes" key="XF86/' \
+      /etc/xdg/labwc/rc.xml > "$dir/rc.xml" && grep -q '</labwc_config>' "$dir/rc.xml" && echo "$dir" || echo /etc/xdg/labwc
+}
+
 run_desktop() {
   start=$(seconds)
   (
-    bin=labwc
-    case "$1" in new|other) bin="$NEW_ENGINE" ;; esac
+    bin=labwc settings=/etc/xdg/labwc
+    case "$1" in new|other) bin="$NEW_ENGINE" settings="$(engine_settings 2>/dev/null)" ;; esac
     # labwc 0.7 only reads menu.xml from its active config directory, so point it at
     # Stoa's system config unless the user has made their own (which safe mode leaves out).
     own="${XDG_CONFIG_HOME:-$HOME/.config}/labwc"
@@ -263,7 +272,7 @@ run_desktop() {
       *) [ "$virt" = none ] && export STOA_FAST_REFRESH=1 ;;
     esac
     set -- "$bin"
-    { [ -n "$own" ] && [ -d "$own" ]; } || set -- "$@" -C /etc/xdg/labwc
+    { [ -n "$own" ] && [ -d "$own" ]; } || set -- "$@" -C "$settings"
     log "starting: $* (WLR_RENDERER=${WLR_RENDERER:-auto})"
     exec "$@"
   ) >> "$LOG" 2>&1

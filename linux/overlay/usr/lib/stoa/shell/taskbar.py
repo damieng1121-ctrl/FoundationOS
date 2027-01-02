@@ -1,5 +1,6 @@
 """The Stoa bar: a floating glass bar with the Stoa menu, search, apps, status and clock."""
 import datetime
+import os
 
 import gi
 
@@ -55,7 +56,8 @@ class Taskbar(Gtk.Window):
         start = theme.css(Gtk.Button(), "fs-tb-btn", "fs-start")
         pb = GdkPixbuf.Pixbuf.new_from_file_at_size("/usr/share/stoa/logo-round-96.png", 34, 34)
         start.add(Gtk.Image.new_from_pixbuf(pb))
-        self.tips.attach(start, "Stoa menu (Super+Space)")
+        # Only the new graphics engine has the Windows key alone (stoa-session), and only that one says its version.
+        self.tips.attach(start, "Stoa menu (Windows key)" if os.environ.get("LABWC_VER") else "Stoa menu (Super+Space)")
         start.set_valign(Gtk.Align.CENTER)
         start.connect("clicked", lambda *_: shell.start.toggle())
         left.pack_start(start, False, False, 0)

@@ -121,6 +121,9 @@ calendar:indeterminate { color: #55607a; }
 menu, .menu { background-color: #161d2e; color: #e9edf7; border-radius: 10px; padding: 6px; }
 menuitem { padding: 6px 12px; border-radius: 6px; }
 menuitem:hover { background-color: #2a3550; }
+.fs-keys { padding: 12px 18px; min-height: 26px; }
+.fs-keys trough { background-color: rgba(255,255,255,0.15); border: none; border-radius: 3px; min-height: 6px; }
+.fs-keys progress { background-color: #4f8cff; background-image: none; border: none; border-radius: 3px; min-height: 6px; }
 .fs-hovertip { padding: 6px 10px; border-radius: 8px; color: #e9edf7; font-size: 12px; }
 """
 

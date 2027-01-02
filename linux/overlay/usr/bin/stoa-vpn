@@ -273,6 +273,10 @@ def window():
                               ["=" + socket.gethostname()] * this_pc.get_active() + ["+My phone"] * phone.get_active(),
                               this_pc.get_active() and not uuid, password.get_text() if by_password.get_active() else None)
             self.bottom(button("Add it" if uuid else "Set it up", go_on, "f-primary"))
+            blank = [e for e in (host, user, password if known.get("by_password") else None, device if uuid else None)
+                     if e and not e.get_text()]
+            if blank:
+                blank[0].grab_focus()
 
         def make(self, uuid, devices, for_this_pc, password):
             form = dict(self.form)

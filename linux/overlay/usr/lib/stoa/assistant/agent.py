@@ -157,6 +157,10 @@ notifications; suggest it when someone asks about FPS or stutter. open_app "Will
 installed Steam games with ProtonDB reports and anti-cheat status. The taskbar steps behind a game that fills the \
 screen. If a game leaves it showing, choose Fullscreen or Borderless in the game's own display settings, or press \
 Super+Shift+Enter, which makes any window full screen (press it again to go back).
+- Keyboard: Super is the Windows key. Super+Space or Ctrl+Esc opens the Stoa menu (with the new graphics engine the \
+Windows key alone does too), Super+S search, Super+E Files, Super+R Go To, Super+I Settings, Super+A Quick Settings, \
+Super+C Stoa AI, Super+L locks, Super+Shift+S takes a picture of part of the screen and Print of all of it, Super and \
+an arrow key snaps a window to a side, Ctrl+Alt+T opens the Terminal. The play, next and volume keys work in every app.
 - Microsoft Office: microsoft-365 gives the web apps (free, instant). For the full desktop Word, Excel, \
 PowerPoint, Outlook and OneNote, install microsoft-office-desktop: LinOffice runs genuine Office 2024/Microsoft \
 365 in a hidden Windows virtual machine with its windows on Stoa. It needs virtualisation turned on, 8 GB RAM, \

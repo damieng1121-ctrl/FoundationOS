@@ -60,7 +60,7 @@ another computer, with names and a look of its own:
 
 | Shortcut | Action |
 |---|---|
-| Super+Space or Ctrl+Esc | Stoa menu |
+| Super+Space or Ctrl+Esc, and with the new graphics engine also Super alone | Stoa menu |
 | Super+S | Search |
 | Super+E | Files |
 | Super+R | Go To |
@@ -73,6 +73,8 @@ another computer, with names and a look of its own:
 | Super+Shift+Enter | Full screen on/off, for any window |
 | Ctrl+Alt+T or Super+Enter | Terminal |
 | Alt+Tab, Alt+F4 | Switch / close windows |
+| Volume, microphone and brightness keys | Change it, and show it for a moment |
+| Play, stop, next and previous keys | For the app that's playing, or that played last (Spotify, a video in the browser …) |
 
 ## Stoa AI
 

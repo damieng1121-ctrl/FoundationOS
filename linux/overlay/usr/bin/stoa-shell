@@ -54,12 +54,7 @@ class Shell(Gtk.Application):
         self.desktop.show_all()
         self.taskbar.show_all()
         self.hold()
-        self.ready = True
-
-    def do_command_line(self, cl):
-        args = cl.get_arguments()[1:]
-        cmd = args[0] if args else ""
-        actions = {
+        self.commands = {
             "start": self.start.toggle,
             "search": self.start.open_search,
             "quick": self.quick.toggle,
@@ -68,8 +63,28 @@ class Shell(Gtk.Application):
             "wallpaper": self.desktop.load_wallpaper,
             "power": lambda: self.power_menu(None),
         }
-        if cmd in actions:
-            actions[cmd]()
+        self._listen_to_keys()
+        self.ready = True
+
+    def _listen_to_keys(self):
+        """stoa-key, which the keyboard shortcuts run, uses these actions. Starting this program for each press takes longer."""
+        from keys import Display, Players
+        display = Display()
+        players = Players(display)
+
+        def add(name, kind, do):
+            action = Gio.SimpleAction.new(name, GLib.VariantType(kind) if kind else None)
+            action.connect("activate", lambda _a, value: do(value.unpack() if kind else None))
+            self.add_action(action)
+        for name, do in self.commands.items():
+            add(name, None, lambda _value, do=do: do())
+        add("show", "(ss)", lambda value: display.level(*value))
+        add("media", "s", players.press)
+
+    def do_command_line(self, cl):
+        cmd = (cl.get_arguments()[1:] or [""])[0]
+        if cmd in self.commands:
+            self.commands[cmd]()
         return 0
 
     def power_menu(self, widget):

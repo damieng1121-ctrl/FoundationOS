@@ -145,13 +145,19 @@ class QuickSettings(Popup):
             self.grid.child_set_property(tile, "top-attach", i // 3)
 
     def refresh(self):
+        def vpn_on():
+            try:
+                return next((v["name"] for v in vpn.vpns() if v["on"]), None)
+            except vpn.Problem:   # the network service isn't running; the sound and the rest still work
+                return None
+
         def read():
             return {
                 "wifi": system.wifi_enabled(), "has_wifi": system.has_wifi(), "net": system.network(),
                 "bt": system.bluetooth(), "air": system.airplane(), "vol": system.volume(),
                 "bri": system.brightness(), "bat": system.battery(),
                 "game": os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "stoa-gamemode")),
-                "vpn": next((v["name"] for v in vpn.vpns() if v["on"]), None),
+                "vpn": vpn_on(),
             }
 
         def show(s):

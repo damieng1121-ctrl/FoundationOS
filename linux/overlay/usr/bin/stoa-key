@@ -1,0 +1,34 @@
+#!/bin/sh
+# What the keys in /etc/xdg/labwc/rc.xml run. It tells the running taskbar directly, which takes a few milliseconds.
+# "stoa-shell start" does the same, but a whole Python program has to start for that first, at every press.
+#
+#   stoa-key start | search | quick | calendar | run       open that, or close it again
+#   stoa-key volume up | down | mute                       change it, and show it for a moment
+#   stoa-key microphone                                    on or off
+#   stoa-key brightness up | down
+#   stoa-key media play | pause | stop | next | previous   for the player that's playing, or that played last
+
+tell() {
+    exec gdbus call --session --timeout 5 -d os.stoa.Shell -o /os/stoa/Shell -m org.gtk.Actions.Activate "$1" "$2" '{}' \
+        >/dev/null 2>&1
+}
+
+speaker=@DEFAULT_AUDIO_SINK@
+microphone=@DEFAULT_AUDIO_SOURCE@
+
+case "$1 $2" in
+    "volume up") wpctl set-mute $speaker 0; wpctl set-volume -l 1.0 $speaker 5%+ ;;   # louder also means: not muted
+    "volume down") wpctl set-volume $speaker 5%- ;;
+    "volume mute") wpctl set-mute $speaker toggle ;;
+    "microphone ") wpctl set-mute $microphone toggle ;;
+    "brightness up") now=$(brightnessctl -m -c backlight set 5%+) ;;
+    "brightness down") now=$(brightnessctl -m -c backlight set 5%-) ;;
+esac 2>/dev/null
+
+case "$1" in
+    volume) tell show "[<('volume', '$(wpctl get-volume $speaker 2>/dev/null)')>]" ;;
+    microphone) tell show "[<('microphone', '$(wpctl get-volume $microphone 2>/dev/null)')>]" ;;
+    brightness) [ -z "$now" ] || tell show "[<('brightness', '$(echo "$now" | cut -d, -f4)')>]" ;;   # empty: no such screen
+    media) tell media "[<'$2'>]" ;;
+    *) tell "$1" '[]' ;;
+esac
