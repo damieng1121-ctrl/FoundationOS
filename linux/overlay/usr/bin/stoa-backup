@@ -639,7 +639,9 @@ def window():
                               "copying": "Seeing what's new…", "whole": "Now the whole PC. Seeing what's new…"}.get(p["what"], "")
                     if far:
                         small_ = ("The whole PC: " if p["what"] == "whole" else "") + f"{human(p['done'])} of {human(p['total'])}"
-                        if p.get("left") and p["left"] < 48 * 3600:
+                        # A guess from the first few files is far off: "12 hours left" for what takes a minute.
+                        steady = time.time() - p["since"] > (20 if far > 0.01 else 120)
+                        if steady and p.get("left") and p["left"] < 48 * 3600:
                             small_ += f" · {how_long(p['left'])} left"
                     return "busy", "Backing up…", small_, [("Stop", self.stop, "f-ghost")], far
                 if time.time() - getattr(self, "started", 0) < 6 and st.get("tried", 0) < self.started:
