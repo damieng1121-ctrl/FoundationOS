@@ -58,6 +58,15 @@ seconds() { cut -d. -f1 /proc/uptime; }  # not the clock: that can jump when the
 virt="$(systemd-detect-virt 2>/dev/null)"
 [ -n "$virt" ] || virt=none
 log "Stoa session starting (version $(cat /usr/share/stoa/VERSION 2>/dev/null), virt=$virt, kernel $(uname -r))"
+
+# Documents, Downloads, Music and so on, and the file that tells programs where they are. Only at the first sign-in.
+(
+  folders="${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs"
+  if [ ! -e "$folders" ]; then
+    mkdir -p "${folders%/*}" "$HOME/Desktop" "$HOME/Documents" "$HOME/Downloads" "$HOME/Music" "$HOME/Pictures" "$HOME/Videos"
+    cp /usr/share/stoa/user-dirs.dirs "$folders"
+  fi
+) 2>/dev/null
 ls -l /dev/dri >> "$LOG" 2>&1
 
 if [ "$virt" != none ]; then

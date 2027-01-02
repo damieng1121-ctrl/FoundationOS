@@ -1,0 +1,12 @@
+# The same as systemd's own, except that it doesn't wait for the network (After=network.target there). The login screen comes after
+# this, so it used to wait for the firewall and NetworkManager as well, which it doesn't need.
+[Unit]
+Description=Permit User Sessions
+Documentation=man:systemd-user-sessions.service(8)
+After=remote-fs.target nss-user-lookup.target home.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/systemd/systemd-user-sessions start
+ExecStop=/usr/lib/systemd/systemd-user-sessions stop

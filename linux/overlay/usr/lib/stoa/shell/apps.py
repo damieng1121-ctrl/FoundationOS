@@ -7,7 +7,9 @@ import sys
 
 from gi.repository import Gio, GLib, Gtk
 
-import system
+sys.path.append("/usr/lib/stoa")
+import appgroup  # noqa: E402
+import system  # noqa: E402
 
 CONFIG = os.path.join(GLib.get_user_config_dir(), "stoa")
 PINS_FILE = os.path.join(CONFIG, "pinned.json")
@@ -81,19 +83,27 @@ def is_pinned(kind, desktop_id):
     return any(a.get_id() == desktop_id for a in pins(kind))
 
 
+groups = appgroup.Groups()
+
+
 def launch(a):
     system.desktop_works()
+    # An icon on the Desktop has no id.
+    name = a.get_id() or a.get_startup_wm_class() or os.path.basename(a.get_filename() or a.get_executable() or "")
+    context = Gio.AppLaunchContext()
+    context.connect("launched", lambda _context, _app, data: groups.started(data.unpack().get("pid"), name.removesuffix(".desktop")))
     try:
-        a.launch([], None)
+        a.launch([], context)
     except GLib.Error:
         cmd = a.get_commandline() or ""
         if cmd:
-            subprocess.Popen(cmd.split("%")[0].split(), start_new_session=True)
+            groups.started(subprocess.Popen(cmd.split("%")[0].split(), start_new_session=True).pid, name)
 
 
 def run_command(cmd):
-    subprocess.Popen(["sh", "-c", cmd], start_new_session=True,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen(["sh", "-c", cmd], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    groups.started(p.pid, os.path.basename(cmd.split()[0]))
 
 
 def add_windows_options(menu, a, before=None):

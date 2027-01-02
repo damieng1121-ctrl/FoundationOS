@@ -25,6 +25,14 @@ wanted() {
     END { flush() }'
 }
 
+# What the kernel knows about the screens: which are connected, and what they can do. Read without starting a program.
+look() {
+  seen=
+  for f in /sys/class/drm/card*-*/status /sys/class/drm/card*-*/modes; do
+    [ -r "$f" ] && while read -r line; do seen="$seen $line"; done < "$f"
+  done
+}
+
 # The desktop this belongs to has gone (labwc tells it its LABWC_PID): stop, don't follow the next one as well.
 stop_with_desktop() { [ -n "$LABWC_PID" ] && [ ! -d "/proc/$LABWC_PID" ] && exit 0; }
 
@@ -47,16 +55,22 @@ if [ -n "$STOA_FAST_REFRESH" ] && [ -n "$LABWC_PID" ]; then
   done
 fi
 
+rounds=0 before=
 while :; do
   stop_with_desktop
+  look
+  [ "$seen" = "$before" ] || rounds=0
+  before=$seen rounds=$((rounds + 1))
   if [ -e "$manual" ]; then
-    :
+    rounds=0
   elif [ -n "$STOA_COMPAT" ] && [ -n "$STOA_X_DISPLAY" ]; then
     dims=$(DISPLAY="$STOA_X_DISPLAY" xdpyinfo 2>/dev/null | awk '/dimensions:/{print $2; exit}')
     cur=$(wlr-randr 2>/dev/null | awk '/\(current\)/{print $1; exit}')
     if [ -n "$dims" ] && [ "$dims" != "$cur" ]; then
       wlr-randr --output X11-1 --custom-mode "$dims" >/dev/null 2>&1
     fi
+  elif [ "$rounds" -gt 5 ] && [ $((rounds % 15)) != 0 ]; then
+    :   # nothing has changed: ask the desktop only every half minute, in case something else changed its screens
   elif [ -n "$STOA_FAST_REFRESH" ]; then
     mkdir -p "$rates" 2>/dev/null
     wanted 1 | while read -r out mode size; do

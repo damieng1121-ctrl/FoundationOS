@@ -30,6 +30,7 @@ import urllib.request
 import yaml
 
 sys.path.insert(0, "/usr/lib/stoa")
+import appgroup  # noqa: E402
 import winapps  # noqa: E402
 
 CATALOG = os.environ.get("FPKG_CATALOG", "/usr/share/stoa/catalog.yaml")
@@ -460,6 +461,8 @@ def run_windows(path, args=(), bottle_id=None, engine=None, only_prepare=False):
                                   winapps.log_path(log), path, *args], start_new_session=True,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+        if not sys.stdout.isatty():
+            appgroup.join(winapps.window_class(engine, path))   # opened from Files, say: not in the same group as the desktop
         log, start = (bottle_id if rec else os.path.basename(bottle)), time.time()
         res = winapps.run(engine, bottle, path, args, cwd, (rec or {}).get("arch", "win64"), log, game,
                           problem if have("stoa-app-installer") and not sys.stdout.isatty() else None)
